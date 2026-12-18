@@ -1,5 +1,9 @@
 # FN Launcher
 
+<img width="1377" height="818" alt="{07BE42F4-2F9A-496B-B947-695D181EC36B}" src="https://github.com/user-attachments/assets/f1da0d0e-4c09-4aa4-aed0-31ecc5d235b8" />
+
+
+
 **Desarrollador: Frankchu026**
 
 Lanzador ligero de Fortnite escrito en Rust. La interfaz es completamente nativa (egui/eframe): no hay HTML ni WebView2 en la ventana principal. WebView2 se usa **únicamente** en la ventana de inicio de sesión de Epic, que se abre como proceso independiente y se cierra en cuanto se obtiene la sesión. No se muestra ninguna ventana de consola en ningún momento.
@@ -32,7 +36,5 @@ El instalador no pide administrador: instala en `%LOCALAPPDATA%\Programs`, crea 
 
 ## Licencia
 
-GPL-3.0-only. Consulta `COPYING` y `NOTICE` para los detalles. Si distribuyes el ejecutable o el instalador, publica también el código fuente correspondiente.
-
-<img width="1377" height="818" alt="{07BE42F4-2F9A-496B-B947-695D181EC36B}" src="https://github.com/user-attachments/assets/7707a547-6d61-409d-9ecc-83ef9d946826" />
+GPL-3.0-only. Consulta `LICENSE` y `NOTICE` para los detalles. Si distribuyes el ejecutable o el instalador, publica también el código fuente correspondiente.
 
