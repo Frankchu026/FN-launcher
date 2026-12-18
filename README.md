@@ -33,3 +33,6 @@ El instalador no pide administrador: instala en `%LOCALAPPDATA%\Programs`, crea 
 ## Licencia
 
 GPL-3.0-only. Consulta `COPYING` y `NOTICE` para los detalles. Si distribuyes el ejecutable o el instalador, publica también el código fuente correspondiente.
+
+<img width="1377" height="818" alt="{07BE42F4-2F9A-496B-B947-695D181EC36B}" src="https://github.com/user-attachments/assets/7707a547-6d61-409d-9ecc-83ef9d946826" />
+
