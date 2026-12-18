@@ -18,11 +18,19 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("FN Launcher")
+        .with_inner_size([1280.0, 720.0])
+        .with_min_inner_size([900.0, 560.0]);
+
+    let viewport = if let Some(icon) = load_app_icon() {
+        viewport.with_icon(std::sync::Arc::new(icon))
+    } else {
+        viewport
+    };
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("FN Launcher")
-            .with_inner_size([1280.0, 720.0])
-            .with_min_inner_size([900.0, 560.0]),
+        viewport,
         centered: true,
         ..Default::default()
     };
@@ -628,6 +636,20 @@ fn load_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     let size = [img.width() as usize, img.height() as usize];
     let pixels = img.into_raw();
     Some(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    // Prefer embedded icon (always available), then external assets/icon.png.
+    let bytes: Vec<u8> = std::fs::read(legendary::exe_dir().join("assets").join("icon.png"))
+        .ok()
+        .unwrap_or_else(|| include_bytes!("../assets/icon.png").to_vec());
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }
 
 /// Ejecuta el flujo de login en un proceso hijo (--login) para que WebView2
