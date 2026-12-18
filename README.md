@@ -24,6 +24,20 @@ El binario de Legendary se incluye dentro del ejecutable (`assets/bin/legendary.
 
 Fortnite y Epic Games son marcas de Epic Games, Inc. Este proyecto no está afiliado a Epic Games.
 
+## Actualizaciones del launcher
+
+El launcher comprueba si hay una versión nueva en GitHub al iniciar y cada 15 minutos mientras está abierto. Cuando la hay, aparece una ventana con el botón **Actualizar ahora** y **Más tarde**: no se instala nada sin tu confirmación. Al actualizar, descarga el instalador, verifica su SHA256 y lo ejecuta en silencio; el instalador cierra y vuelve a abrir el launcher.
+
+La comprobación se puede desactivar en **Opciones → Comprobar actualizaciones del launcher automáticamente**. Desde ahí también puedes pulsar **Buscar actualizaciones**. Los eventos se registran en `%APPDATA%\FNLauncher\logs\updater.log`.
+
+### Publicar una versión nueva
+
+1. Actualiza `version` en `Cargo.toml` (por ejemplo, `0.6.0`).
+2. Crea y publica una release en GitHub con el tag `v0.6.0` (el tag debe coincidir con la versión).
+3. El workflow `.github/workflows/release.yml` compila el proyecto, genera `dist\FN-Launcher-Setup.exe` y su `.sha256`, y los adjunta a esa release.
+4. Los launchers ya instalados mostrarán el aviso al detectar el release.
+
+Si la release se publica antes de que el workflow termine de subir los archivos, el launcher lo intentará de nuevo en la siguiente comprobación.
 ## Compilar e instalar
 
 1. Instala Rust desde <https://rustup.rs>.

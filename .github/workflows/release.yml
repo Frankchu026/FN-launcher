@@ -1,0 +1,67 @@
+name: Publicar instalador del launcher
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag de la release (ej. v0.6.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Determinar tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = '${{ github.event.release.tag_name }}'
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = '${{ inputs.tag }}' }
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw 'No se indicó tag' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Checkout del tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Comprobar versión
+        shell: pwsh
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $m) { throw 'No se encontró version en Cargo.toml' }
+          $v = $m.Matches[0].Groups[1].Value
+          $tag = '${{ steps.meta.outputs.tag }}'.TrimStart([char[]]@('v','V'))
+          if ($v -ne $tag) { throw "Cargo.toml dice $v pero el tag es $tag. Actualiza Cargo.toml antes de publicar." }
+          Write-Host "Versión: $v"
+
+      - name: Compilar instalador
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Calcular SHA256
+        shell: pwsh
+        run: |
+          $setup = 'dist/FN-Launcher-Setup.exe'
+          if (-not (Test-Path -LiteralPath $setup)) { throw "No existe $setup" }
+          $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
+          $h | Set-Content -Path 'dist/FN-Launcher-Setup.exe.sha256' -Encoding ascii -NoNewline
+          Write-Host "SHA256: $h"
+
+      - name: Adjuntar archivos a la release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          files: |
+            dist/FN-Launcher-Setup.exe
+            dist/FN-Launcher-Setup.exe.sha256
+          fail_on_unmatched_files: true

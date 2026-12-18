@@ -13,6 +13,8 @@ pub struct Config {
     pub no_https: bool,
     pub skip_version_check: bool,
     pub launch_args: String,
+    /// Comprobar nuevas versiones del launcher (la instalación siempre se confirma).
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -24,6 +26,7 @@ impl Default for Config {
             no_https: false,
             skip_version_check: false,
             launch_args: String::new(),
+            auto_update: true,
         }
     }
 }

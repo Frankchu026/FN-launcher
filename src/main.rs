@@ -4,6 +4,7 @@
 
 mod config;
 mod legendary;
+mod updater;
 
 use eframe::egui;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -220,6 +221,9 @@ enum AppMsg {
     LoginFinished(Result<(), String>),
     FolderPicked(String),
     OpFinished { op: String, result: Result<(), String> },
+    LauncherUpdateCheck(Result<Option<updater::LauncherUpdate>, String>),
+    LauncherUpdateStatus(String),
+    LauncherUpdateDone(Result<(), String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -268,6 +272,14 @@ struct LauncherApp {
     connecting_login: bool,
     confirm_uninstall: bool,
 
+    // actualizaciones del launcher
+    launcher_update: Option<updater::LauncherUpdate>,
+    launcher_update_busy: bool,
+    launcher_update_status: Option<String>,
+    update_notification: bool,
+    update_dismissed_version: Option<String>,
+    last_update_check: Instant,
+
     // imágenes
     bg_tex: Option<egui::TextureHandle>,
     logo_tex: Option<egui::TextureHandle>,
@@ -280,6 +292,7 @@ impl LauncherApp {
         setup_style(&cc.egui_ctx);
 
         let (tx, rx) = mpsc::channel();
+        let cfg = config::load();
         let app = Self {
             tx: tx.clone(),
             rx,
@@ -298,11 +311,17 @@ impl LauncherApp {
             pct: 0.0,
             eta: String::new(),
             detail: String::new(),
-            settings: config::load(),
-            settings_draft: config::load(),
+            settings: cfg.clone(),
+            settings_draft: cfg.clone(),
             toast: None,
             connecting_login: false,
             confirm_uninstall: false,
+            launcher_update: None,
+            launcher_update_busy: false,
+            launcher_update_status: None,
+            update_notification: false,
+            update_dismissed_version: None,
+            last_update_check: Instant::now(),
             bg_tex: None,
             logo_tex: None,
             bg_bytes: None,
@@ -316,6 +335,15 @@ impl LauncherApp {
             let _ = tx.send(AppMsg::Assets { bg, logo });
             load_state(&tx);
         });
+
+        // Comprobar si hay una versión nueva del launcher.
+        if cfg.auto_update {
+            let tx_up = app.tx.clone();
+            std::thread::spawn(move || {
+                let res = updater::check_latest();
+                let _ = tx_up.send(AppMsg::LauncherUpdateCheck(res));
+            });
+        }
 
         app
     }
@@ -420,6 +448,40 @@ impl LauncherApp {
                         }
                     }
                 }
+                AppMsg::LauncherUpdateCheck(res) => {
+                    self.launcher_update_busy = false;
+                    self.last_update_check = Instant::now();
+                    match res {
+                        Ok(Some(u)) => {
+                            // Avisar, pero no instalar hasta que el usuario lo confirme.
+                            if self.update_dismissed_version.as_deref() != Some(u.version.as_str()) {
+                                self.update_notification = true;
+                            }
+                            self.launcher_update = Some(u);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            updater::log_line(&format!("Error al comprobar actualizaciones: {e}"));
+                        }
+                    }
+                }
+                AppMsg::LauncherUpdateStatus(s) => {
+                    self.launcher_update_status = Some(s);
+                }
+                AppMsg::LauncherUpdateDone(res) => {
+                    self.launcher_update_busy = false;
+                    self.launcher_update_status = None;
+                    self.launcher_update = None;
+                    match res {
+                        Ok(()) => {
+                            // El instalador cierra y reabre la app (/CLOSEAPPLICATIONS /RESTARTAPPLICATIONS).
+                            self.toast("Actualizando el launcher…");
+                        }
+                        Err(e) => {
+                            self.toast(format!("No se pudo actualizar el launcher: {e}"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -452,6 +514,42 @@ impl LauncherApp {
             if legendary::update_available() {
                 let _ = tx.send(AppMsg::UpdateAvailable);
             }
+        });
+    }
+
+    fn check_launcher_update_async(&mut self) {
+        if self.launcher_update_busy {
+            return;
+        }
+        self.launcher_update_busy = true;
+        self.last_update_check = Instant::now();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = updater::check_latest();
+            let _ = tx.send(AppMsg::LauncherUpdateCheck(res));
+        });
+    }
+
+    /// Igual que la comprobación periódica, pero vuelve a mostrar el aviso
+    /// aunque ya se hubiera pulsado "Más tarde" para esa versión.
+    fn check_launcher_update_manual(&mut self) {
+        self.update_dismissed_version = None;
+        self.check_launcher_update_async();
+    }
+
+    fn start_launcher_update(&mut self) {
+        if self.launcher_update_busy {
+            return;
+        }
+        let Some(u) = self.launcher_update.clone() else { return };
+        self.launcher_update_busy = true;
+        let status = format!("Descargando launcher v{}…", u.version);
+        self.launcher_update_status = Some(status.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(AppMsg::LauncherUpdateStatus(status));
+            let res = updater::install(&u);
+            let _ = tx.send(AppMsg::LauncherUpdateDone(res));
         });
     }
 
@@ -731,6 +829,14 @@ impl eframe::App for LauncherApp {
         self.poll_messages(ctx);
         self.ensure_textures(ctx);
 
+        // Comprobar nuevas versiones del launcher mientras la app está abierta.
+        if self.settings.auto_update
+            && self.screen == Screen::Ready
+            && self.last_update_check.elapsed() >= Duration::from_secs(15 * 60)
+        {
+            self.check_launcher_update_async();
+        }
+
         // Fondo
         let panel_frame = egui::Frame::new().fill(egui::Color32::from_rgb(10, 9, 28));
         egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
@@ -747,6 +853,7 @@ impl eframe::App for LauncherApp {
         // Ventanas modales (nativas)
         self.ui_install_wizard(ctx);
         self.ui_settings(ctx);
+        self.ui_update_notification(ctx);
 
         // Toast
         if let Some((msg, at)) = self.toast.clone() {
@@ -772,6 +879,12 @@ impl eframe::App for LauncherApp {
         // Repaint mientras hay trabajo en curso / login conectando
         if self.busy_op.is_some() || self.connecting_login || self.screen == Screen::Loading {
             ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if self.settings.auto_update
+            || self.update_notification
+            || self.launcher_update_status.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_secs(60));
         }
     }
 }
@@ -960,6 +1073,29 @@ impl LauncherApp {
         ui.add(egui::Label::new(
             egui::RichText::new(&hint).size(14.0).color(egui::Color32::from_rgb(160, 158, 196)),
         ).wrap());
+
+        if let Some(status) = self.launcher_update_status.clone() {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(status).size(13.0).color(cyan));
+        } else if let Some(u) = self.launcher_update.clone() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let notes = if u.notes.is_empty() {
+                    "Sin notas para esta versión.".to_string()
+                } else {
+                    u.notes.clone()
+                };
+                ui.label(
+                    egui::RichText::new(format!("Launcher v{} disponible", u.version))
+                        .size(13.0)
+                        .color(egui::Color32::from_rgb(255, 210, 120)),
+                )
+                .on_hover_text(notes);
+                if secondary_button(ui, "Actualizar launcher").clicked() {
+                    self.start_launcher_update();
+                }
+            });
+        }
     }
 
     fn ui_actions(&mut self, ui: &mut egui::Ui) {
@@ -1086,6 +1222,69 @@ impl LauncherApp {
         }
     }
 
+    fn ui_update_notification(&mut self, ctx: &egui::Context) {
+        if !self.update_notification {
+            return;
+        }
+        let Some(u) = self.launcher_update.clone() else {
+            self.update_notification = false;
+            return;
+        };
+
+        let mut open = true;
+        egui::Window::new("Nueva versión del launcher")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(440.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Hay una versión nueva disponible: v{}",
+                        u.version
+                    ))
+                    .size(16.0)
+                    .strong(),
+                );
+                ui.add_space(6.0);
+                let notes = if u.notes.is_empty() {
+                    "Sin notas para esta versión.".to_string()
+                } else {
+                    u.notes.clone()
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(notes)
+                            .size(13.0)
+                            .color(egui::Color32::from_rgb(155, 154, 192)),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Más tarde").clicked() {
+                        self.update_dismissed_version = Some(u.version.clone());
+                        self.update_notification = false;
+                    }
+                    if primary_button(ui, "Actualizar ahora", true).clicked() {
+                        self.update_notification = false;
+                        self.start_launcher_update();
+                    }
+                });
+                if let Some(status) = self.launcher_update_status.clone() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(status)
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(79, 216, 255)),
+                    );
+                }
+            });
+        if !open {
+            self.update_notification = false;
+        }
+    }
     fn ui_settings(&mut self, ctx: &egui::Context) {
         if self.view != View::Settings {
             return;
@@ -1115,6 +1314,7 @@ impl LauncherApp {
                 ui.add_space(6.0);
                 ui.checkbox(&mut self.settings_draft.no_https, "Descargar sin HTTPS");
                 ui.checkbox(&mut self.settings_draft.skip_version_check, "Omitir comprobación de versión al jugar");
+                ui.checkbox(&mut self.settings_draft.auto_update, "Comprobar actualizaciones del launcher automáticamente");
 
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("ARGUMENTOS DE LANZAMIENTO").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
@@ -1123,6 +1323,17 @@ impl LauncherApp {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Launcher v{}", updater::CURRENT_VERSION))
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(155, 154, 192)),
+                    );
+                    if ui.button("Buscar actualizaciones").clicked() {
+                        self.check_launcher_update_manual();
+                    }
+                });
 
                 if self.installed {
                     ui.horizontal_wrapped(|ui| {

@@ -23,6 +23,11 @@ if (-not $iscc) {
 }
 if (-not $iscc) { throw "No se encontró Inno Setup (ISCC.exe). Instálalo desde https://jrsoftware.org/isdl.php" }
 
-& $iscc "installer\fn-launcher.iss"
+# La versión del instalador siempre es la de Cargo.toml (override: /DAppVersion=x).
+$m = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+if (-not $m) { throw "No se encontró la versión en Cargo.toml" }
+$version = $m.Matches[0].Groups[1].Value
+
+& $iscc "/DAppVersion=$version" "installer\fn-launcher.iss"
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup falló" }
 Write-Host "Listo: dist\FN-Launcher-Setup.exe"
