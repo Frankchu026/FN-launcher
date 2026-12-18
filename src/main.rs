@@ -606,10 +606,18 @@ fn load_state(tx: &Sender<AppMsg>) {
 }
 
 fn load_asset_bytes(names: &[&str]) -> Option<Vec<u8>> {
+    // 1) Arte externo junto al exe: permite cambiar el fondo sin recompilar.
     for n in names {
         let path = legendary::exe_dir().join("assets").join(n);
         if let Ok(bytes) = std::fs::read(&path) {
             return Some(bytes);
+        }
+    }
+    // 2) Arte incluido en el binario: el fondo siempre aparece, incluso al
+    //    ejecutar target\release\fn-launcher.exe sin carpeta assets al lado.
+    for n in names {
+        if *n == "bg.jpg" {
+            return Some(include_bytes!("../assets/bg.jpg").to_vec());
         }
     }
     None
@@ -759,13 +767,49 @@ fn paint_background(ui: &mut egui::Ui, rect: egui::Rect, bg: Option<&egui::Textu
         painter.rect_filled(rect, 0u8, egui::Color32::from_rgb(11, 10, 36));
     }
 
-    // Vignette / sombreado para legibilidad
-    let top = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.25));
-    painter.rect_filled(top, 0u8, egui::Color32::from_rgba_unmultiplied(6, 5, 22, 140));
-    let bottom = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - rect.height() * 0.55), rect.max);
-    painter.rect_filled(bottom, 0u8, egui::Color32::from_rgba_unmultiplied(6, 5, 22, 185));
-    let left = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + rect.width() * 0.55, rect.max.y));
-    painter.rect_filled(left, 0u8, egui::Color32::from_rgba_unmultiplied(6, 5, 22, 90));
+    // Sombreado continuo para legibilidad. Se genera como una malla con la
+    // opacidad interpolada en cada vértice: así no hay rectángulos con bordes
+    // rectos que hagan parecer la imagen dividida o cortada.
+    let mut mesh = egui::epaint::Mesh::default();
+    let cols = 48usize;
+    let rows = 28usize;
+
+    fn smoothstep(t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    for j in 0..=rows {
+        let ty = j as f32 / rows as f32;
+        let y = egui::lerp(rect.min.y..=rect.max.y, ty);
+        for i in 0..=cols {
+            let tx = i as f32 / cols as f32;
+            let x = egui::lerp(rect.min.x..=rect.max.x, tx);
+
+            let top = 0.42 * smoothstep((0.34 - ty) / 0.34);
+            let bottom = 0.55 * smoothstep((ty - 0.42) / 0.58);
+            let left = 0.26 * smoothstep((0.62 - tx) / 0.62) * smoothstep((ty - 0.12) / 0.50);
+            let alpha = (1.0 - (1.0 - top) * (1.0 - bottom) * (1.0 - left)).min(0.72);
+
+            mesh.colored_vertex(
+                egui::pos2(x, y),
+                egui::Color32::from_rgba_unmultiplied(6, 5, 22, (alpha * 255.0) as u8),
+            );
+        }
+    }
+
+    let stride = (cols + 1) as u32;
+    for j in 0..rows as u32 {
+        for i in 0..cols as u32 {
+            let a = j * stride + i;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 impl LauncherApp {
