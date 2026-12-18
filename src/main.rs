@@ -1,0 +1,1177 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Sin consola nunca, ni en debug: todo lo que hace Legendary queda en %APPDATA%\FNLauncher\logs
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod config;
+mod legendary;
+
+use eframe::egui;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+fn main() -> eframe::Result<()> {
+    // Modo login: abre SOLO la ventana WebView2 de Epic para iniciar sesión y sale.
+    // Se ejecuta como proceso separado para que WebView2 no se use en la UI principal.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--login") {
+        run_login_mode();
+        return Ok(());
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("FN Launcher")
+            .with_inner_size([1280.0, 720.0])
+            .with_min_inner_size([900.0, 560.0]),
+        centered: true,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "FN Launcher",
+        options,
+        Box::new(|cc| Ok(Box::new(LauncherApp::new(cc)))),
+    )
+}
+
+/* =========================
+ *  LOGIN (WebView2 only)
+ * ========================= */
+
+const LOGIN_URL: &str = "https://www.epicgames.com/id/login?redirectUrl=https%3A%2F%2Fwww.epicgames.com%2Fid%2Fapi%2Fredirect%3FclientId%3D34a02cf8f4414e29b15921876da36f9a%26responseType%3Dcode";
+
+/// Tras iniciar sesión, Epic redirige a /id/api/redirect, que muestra un JSON con `authorizationCode`.
+/// Se vigila la página y se envía el JSON una sola vez.
+const LOGIN_JS: &str = r#"
+(function () {
+  if (window.__fnLogin) return;
+  window.__fnLogin = true;
+  var sent = false;
+  setInterval(function () {
+    if (sent || !location.hostname.endsWith('epicgames.com')) return;
+    if (location.pathname.indexOf('/id/api/redirect') !== 0) return;
+    var t = document.body ? document.body.innerText : '';
+    if (/"authorizationCode"\s*:\s*"[^"]+"/.test(t)) { sent = true; window.ipc.postMessage(t); }
+  }, 400);
+})();
+"#;
+
+fn extract_auth_code(input: &str) -> Option<String> {
+    let t = input.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // La página de redirect de Epic devuelve JSON con authorizationCode.
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+        if let Some(code) = v.get("authorizationCode").and_then(|x| x.as_str()) {
+            let code = code.trim();
+            if !code.is_empty() && code != "null" {
+                return Some(code.to_string());
+            }
+        }
+    }
+    // Fallback: intentar extraer el valor por patrón simple.
+    if let Some(pos) = t.find("\"authorizationCode\"") {
+        let rest = &t[pos..];
+        if let Some(colon) = rest.find(':') {
+            let after = rest[colon + 1..].trim_start();
+            if let Some(stripped) = after.strip_prefix('"') {
+                if let Some(end) = stripped.find('"') {
+                    let code = &stripped[..end];
+                    if !code.is_empty() {
+                        return Some(code.to_string());
+                    }
+                }
+            }
+        }
+    }
+    // Último recurso: si parece un código suelto (sin llaves), usarlo tal cual.
+    if !t.contains('{') && !t.contains(' ') && t.len() >= 8 {
+        return Some(t.trim_matches('"').to_string());
+    }
+    None
+}
+
+fn run_login_mode() {
+    use tao::{
+        dpi::LogicalSize,
+        event::{Event, WindowEvent},
+        event_loop::{ControlFlow, EventLoopBuilder},
+        window::WindowBuilder,
+    };
+    use wry::WebViewBuilder;
+
+    #[derive(Debug)]
+    enum LoginEvent {
+        GotCode(String),
+    }
+
+    let event_loop = EventLoopBuilder::<LoginEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window = match WindowBuilder::new()
+        .with_title("Iniciar sesión en Epic Games")
+        .with_inner_size(LogicalSize::new(520.0, 740.0))
+        .build(&event_loop)
+    {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("LOGIN_ERR:No se pudo crear la ventana de login: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    // Contexto WebView2 con carpeta de datos única por intento:
+    // garantiza que el login de Epic no reutilice una sesión anterior.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let data_dir = std::env::temp_dir().join(format!("fnlauncher-login-webview-{nonce}"));
+    let _ = std::fs::create_dir_all(&data_dir);
+    let mut web_ctx = wry::WebContext::new(Some(data_dir.clone()));
+
+    let _webview = match WebViewBuilder::with_web_context(&mut web_ctx)
+        .with_url(LOGIN_URL)
+        .with_initialization_script(LOGIN_JS)
+        .with_ipc_handler(move |req| {
+            let body = req.body().to_string();
+            let _ = proxy.send_event(LoginEvent::GotCode(body));
+        })
+        .build(&window)
+    {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("LOGIN_ERR:No se pudo iniciar WebView2 para el login: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    event_loop.run(move |event, _, cf| {
+        *cf = ControlFlow::Wait;
+        match event {
+            Event::UserEvent(LoginEvent::GotCode(body)) => {
+                // Extraer SOLO el código (una línea) para que el proceso padre lo lea fiable.
+                match extract_auth_code(&body) {
+                    Some(code) => {
+                        use std::io::Write;
+                        println!("CODE:{code}");
+                        let _ = std::io::stdout().flush();
+                        *cf = ControlFlow::Exit;
+                    }
+                    None => {
+                        eprintln!("LOGIN_ERR:No se pudo leer el código de autorización de Epic.");
+                        *cf = ControlFlow::Exit;
+                    }
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                // Usuario cerró la ventana sin completar el login.
+                println!("CANCELLED");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                *cf = ControlFlow::Exit;
+            }
+            _ => {}
+        }
+    });
+}
+
+/* =========================
+ *  APP (native UI)
+ * ========================= */
+
+#[derive(Clone, Debug)]
+struct ProgressInfo {
+    op: String,
+    pct: f32,
+    eta: String,
+    downloaded: f32,
+    down: f32,
+    disk: f32,
+}
+
+#[derive(Clone, Debug)]
+enum AppMsg {
+    Assets { bg: Option<Vec<u8>>, logo: Option<Vec<u8>> },
+    State {
+        logged: bool,
+        user: String,
+        installed: bool,
+        version: String,
+        path: String,
+        settings: config::Config,
+    },
+    UpdateAvailable,
+    Progress(ProgressInfo),
+    Paused(String),
+    Error(String),
+    Playing(bool),
+    LoginFinished(Result<(), String>),
+    FolderPicked(String),
+    OpFinished { op: String, result: Result<(), String> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Loading,
+    Ready,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Main,
+    Settings,
+    InstallWizard,
+}
+
+struct LauncherApp {
+    tx: Sender<AppMsg>,
+    rx: Receiver<AppMsg>,
+
+    screen: Screen,
+    view: View,
+
+    // estado
+    logged: bool,
+    user: String,
+    installed: bool,
+    version: String,
+    install_path: String,
+    update_available: bool,
+    playing: bool,
+    busy_op: Option<String>,
+    paused: bool,
+    last_op: String,
+
+    // progreso
+    pct: f32,
+    eta: String,
+    detail: String,
+
+    // settings
+    settings: config::Config,
+    settings_draft: config::Config,
+
+    // UI
+    toast: Option<(String, Instant)>,
+    connecting_login: bool,
+    confirm_uninstall: bool,
+
+    // imágenes
+    bg_tex: Option<egui::TextureHandle>,
+    logo_tex: Option<egui::TextureHandle>,
+    bg_bytes: Option<Vec<u8>>,
+    logo_bytes: Option<Vec<u8>>,
+}
+
+impl LauncherApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_style(&cc.egui_ctx);
+
+        let (tx, rx) = mpsc::channel();
+        let app = Self {
+            tx: tx.clone(),
+            rx,
+            screen: Screen::Loading,
+            view: View::Main,
+            logged: false,
+            user: String::new(),
+            installed: false,
+            version: String::new(),
+            install_path: String::new(),
+            update_available: false,
+            playing: false,
+            busy_op: None,
+            paused: false,
+            last_op: "install".into(),
+            pct: 0.0,
+            eta: String::new(),
+            detail: String::new(),
+            settings: config::load(),
+            settings_draft: config::load(),
+            toast: None,
+            connecting_login: false,
+            confirm_uninstall: false,
+            bg_tex: None,
+            logo_tex: None,
+            bg_bytes: None,
+            logo_bytes: None,
+        };
+
+        // Carga inicial (assets + estado de cuenta/instalación) en segundo plano.
+        std::thread::spawn(move || {
+            let bg = load_asset_bytes(&["bg.jpg", "bg.png", "bg.webp"]);
+            let logo = load_asset_bytes(&["logo.png", "logo.webp"]);
+            let _ = tx.send(AppMsg::Assets { bg, logo });
+            load_state(&tx);
+        });
+
+        app
+    }
+
+    fn toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn poll_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                AppMsg::Assets { bg, logo } => {
+                    self.bg_bytes = bg;
+                    self.logo_bytes = logo;
+                    self.ensure_textures(ctx);
+                }
+                AppMsg::State { logged, user, installed, version, path, settings } => {
+                    self.connecting_login = false;
+                    self.logged = logged;
+                    self.user = user;
+                    self.installed = installed;
+                    self.version = version;
+                    self.install_path = path;
+                    self.settings = settings;
+                    self.settings_draft = self.settings.clone();
+                    self.update_available = false;
+                    self.busy_op = None;
+                    self.paused = false;
+                    self.screen = Screen::Ready;
+                    if self.installed {
+                        self.check_update_async();
+                    }
+                }
+                AppMsg::UpdateAvailable => {
+                    self.update_available = true;
+                }
+                AppMsg::Progress(p) => {
+                    self.screen = Screen::Ready;
+                    self.last_op = p.op.clone();
+                    self.busy_op = Some(p.op);
+                    self.paused = false;
+                    self.pct = p.pct;
+                    self.eta = p.eta;
+                    if p.downloaded > 0.0 {
+                        self.detail = format!(
+                            "Descargado {:.0} MiB · ↓ {:.1} MiB/s · disco {:.1} MiB/s",
+                            p.downloaded, p.down, p.disk
+                        );
+                    } else {
+                        self.detail.clear();
+                    }
+                }
+                AppMsg::Paused(op) => {
+                    self.busy_op = Some(op);
+                    self.paused = true;
+                }
+                AppMsg::Error(e) => {
+                    self.connecting_login = false;
+                    self.busy_op = None;
+                    self.paused = false;
+                    self.toast(e);
+                }
+                AppMsg::Playing(on) => {
+                    self.playing = on;
+                    if !on {
+                        // refrescar estado al salir del juego
+                        self.refresh_state_async();
+                    }
+                }
+                AppMsg::LoginFinished(res) => {
+                    self.connecting_login = false;
+                    match res {
+                        Ok(()) => {
+                            self.refresh_state_async();
+                        }
+                        Err(e) => {
+                            if e != "cancelled" {
+                                self.toast(e);
+                            }
+                            self.refresh_state_async();
+                        }
+                    }
+                }
+                AppMsg::FolderPicked(p) => {
+                    self.settings_draft.install_dir = p;
+                }
+                AppMsg::OpFinished { op: _, result } => {
+                    match result {
+                        Ok(()) => {
+                            self.refresh_state_async();
+                        }
+                        Err(e) if e == "cancelled" => {
+                            if self.paused {
+                                // ya estamos en estado pausado
+                            } else {
+                                self.refresh_state_async();
+                            }
+                        }
+                        Err(e) => {
+                            self.toast(e);
+                            self.refresh_state_async();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_textures(&mut self, ctx: &egui::Context) {
+        if self.bg_tex.is_none() {
+            if let Some(bytes) = self.bg_bytes.as_ref() {
+                if let Some(img) = load_image(bytes) {
+                    self.bg_tex = Some(ctx.load_texture("bg", img, egui::TextureOptions::LINEAR));
+                }
+            }
+        }
+        if self.logo_tex.is_none() {
+            if let Some(bytes) = self.logo_bytes.as_ref() {
+                if let Some(img) = load_image(bytes) {
+                    self.logo_tex = Some(ctx.load_texture("logo", img, egui::TextureOptions::LINEAR));
+                }
+            }
+        }
+    }
+
+    fn refresh_state_async(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || load_state(&tx));
+    }
+
+    fn check_update_async(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if legendary::update_available() {
+                let _ = tx.send(AppMsg::UpdateAvailable);
+            }
+        });
+    }
+
+    fn start_login(&mut self) {
+        if self.connecting_login {
+            return;
+        }
+        self.connecting_login = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = do_login_flow();
+            let _ = tx.send(AppMsg::LoginFinished(res));
+        });
+    }
+
+    fn do_logout(&mut self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            legendary::logout();
+            load_state(&tx);
+        });
+    }
+
+    fn start_op(&mut self, op: &str, dir: Option<String>) {
+        let mut cfg = self.settings.clone();
+        if let Some(d) = dir {
+            cfg.install_dir = d;
+            self.settings.install_dir = cfg.install_dir.clone();
+            config::save(&cfg);
+        }
+        let op = op.to_string();
+        self.busy_op = Some(op.clone());
+        self.last_op = op.clone();
+        self.paused = false;
+        self.pct = 0.0;
+        self.eta.clear();
+        self.detail.clear();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let opn = op.clone();
+            let txp = tx.clone();
+            let on = move |pr: &legendary::Progress| {
+                let _ = txp.send(AppMsg::Progress(ProgressInfo {
+                    op: opn.clone(),
+                    pct: pr.pct,
+                    eta: pr.eta.clone(),
+                    downloaded: pr.downloaded,
+                    down: pr.down,
+                    disk: pr.disk,
+                }));
+            };
+            let res = match op.as_str() {
+                "install" => {
+                    legendary::run_dl("install", &legendary::install_args(&cfg.install_dir), &cfg, on)
+                }
+                "update" => legendary::run_dl("update", &[], &cfg, on),
+                "repair" => legendary::run_dl("repair", &[], &cfg, on),
+                _ => Err("Operación desconocida.".into()),
+            };
+            let _ = tx.send(AppMsg::OpFinished { op, result: res });
+        });
+    }
+
+    fn pause_op(&mut self) {
+        legendary::stop(true);
+        if let Some(op) = self.busy_op.clone() {
+            self.paused = true;
+            let _ = self.tx.send(AppMsg::Paused(op));
+        }
+    }
+
+    fn cancel_op(&mut self) {
+        self.paused = false;
+        self.busy_op = None;
+        legendary::stop(false);
+        self.refresh_state_async();
+    }
+
+    fn play(&mut self) {
+        let cfg = self.settings.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match legendary::launch(&cfg) {
+            Ok(mut child) => {
+                let _ = tx.send(AppMsg::Playing(true));
+                let _ = child.wait();
+                let _ = tx.send(AppMsg::Playing(false));
+            }
+            Err(e) => {
+                let _ = tx.send(AppMsg::Error(e));
+            }
+        });
+    }
+
+    fn uninstall(&mut self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = legendary::uninstall() {
+                let _ = tx.send(AppMsg::Error(e));
+            }
+            load_state(&tx);
+        });
+    }
+
+    fn pick_folder(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                let _ = tx.send(AppMsg::FolderPicked(d.to_string_lossy().to_string()));
+            }
+        });
+    }
+
+    fn open_install_dir(&self) {
+        if !self.install_path.is_empty() {
+            let _ = open::that(&self.install_path);
+        }
+    }
+
+    fn open_logs(&self) {
+        let _ = open::that(config::logs_dir());
+    }
+}
+
+/* =========================
+ *  Helpers
+ * ========================= */
+
+fn load_state(tx: &Sender<AppMsg>) {
+    if let Err(e) = legendary::ensure_binary() {
+        let _ = tx.send(AppMsg::Error(e));
+        return;
+    }
+    let cfg = config::load();
+    match legendary::account() {
+        Err(e) => {
+            let _ = tx.send(AppMsg::Error(e));
+        }
+        Ok(None) => {
+            let _ = tx.send(AppMsg::State {
+                logged: false,
+                user: String::new(),
+                installed: false,
+                version: String::new(),
+                path: String::new(),
+                settings: cfg,
+            });
+        }
+        Ok(Some(user)) => {
+            let inst = legendary::installed();
+            let _ = tx.send(AppMsg::State {
+                logged: true,
+                user,
+                installed: inst.is_some(),
+                version: inst.as_ref().map(|i| i.version.clone()).unwrap_or_default(),
+                path: inst.as_ref().map(|i| i.path.clone()).unwrap_or_default(),
+                settings: cfg,
+            });
+        }
+    }
+}
+
+fn load_asset_bytes(names: &[&str]) -> Option<Vec<u8>> {
+    for n in names {
+        let path = legendary::exe_dir().join("assets").join(n);
+        if let Ok(bytes) = std::fs::read(&path) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn load_image(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let pixels = img.into_raw();
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
+}
+
+/// Ejecuta el flujo de login en un proceso hijo (--login) para que WebView2
+/// solo exista durante el login. Devuelve Ok(()) si se logueó, Err("cancelled") si se cerró.
+fn do_login_flow() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--login");
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW (por seguridad)
+    }
+
+    let out = cmd.output().map_err(|e| format!("No se pudo abrir el login: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+
+    // Buscar la línea CODE: (el hijo manda solo el código, una línea)
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("CODE:") {
+            let raw = rest.trim().to_string();
+            let code = extract_auth_code(&raw).unwrap_or(raw);
+            if code.is_empty() {
+                return Err("Código vacío.".into());
+            }
+            return legendary::login(&code);
+        }
+        if line.trim() == "CANCELLED" {
+            return Err("cancelled".into());
+        }
+    }
+
+    // Si no hubo CODE, mirar stderr por un error informado por el proceso hijo
+    for line in stderr.lines() {
+        if let Some(rest) = line.strip_prefix("LOGIN_ERR:") {
+            return Err(rest.trim().to_string());
+        }
+    }
+
+    // Último recurso: intentar extraer el código de todo el stdout (por si el formato cambió)
+    if let Some(code) = extract_auth_code(&stdout) {
+        return legendary::login(&code);
+    }
+
+    if !out.status.success() {
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            return Err("El proceso de login falló.".into());
+        }
+        return Err(msg.to_string());
+    }
+
+    Err("cancelled".into())
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(10.0, 10.0);
+    style.spacing.button_padding = egui::vec2(18.0, 10.0);
+    style.visuals.window_corner_radius = egui::CornerRadius::same(12);
+    style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(10);
+    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(10);
+    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(10);
+    style.visuals.dark_mode = true;
+    ctx.set_style(style);
+}
+
+/* =========================
+ *  UI
+ * ========================= */
+
+impl eframe::App for LauncherApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_messages(ctx);
+        self.ensure_textures(ctx);
+
+        // Fondo
+        let panel_frame = egui::Frame::new().fill(egui::Color32::from_rgb(10, 9, 28));
+        egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
+            let rect = ui.max_rect();
+            paint_background(ui, rect, self.bg_tex.as_ref());
+
+            // Contenido
+            let margin = 48.0;
+            let content = rect.shrink2(egui::vec2(margin, 28.0));
+            let mut ui2 = ui.new_child(egui::UiBuilder::new().max_rect(content));
+            self.ui_main(&mut ui2, content);
+        });
+
+        // Ventanas modales (nativas)
+        self.ui_install_wizard(ctx);
+        self.ui_settings(ctx);
+
+        // Toast
+        if let Some((msg, at)) = self.toast.clone() {
+            if at.elapsed() < Duration::from_secs(6) {
+                egui::Area::new(egui::Id::new("toast"))
+                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -40.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgba_unmultiplied(120, 20, 40, 220))
+                            .corner_radius(egui::CornerRadius::same(18))
+                            .stroke(egui::Stroke::new(1.0f32, egui::Color32::from_rgb(255, 120, 140)))
+                            .inner_margin(egui::Margin::symmetric(18i8, 10i8))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(msg).color(egui::Color32::WHITE).size(14.0));
+                            });
+                    });
+                ctx.request_repaint_after(Duration::from_millis(200));
+            } else {
+                self.toast = None;
+            }
+        }
+
+        // Repaint mientras hay trabajo en curso / login conectando
+        if self.busy_op.is_some() || self.connecting_login || self.screen == Screen::Loading {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+}
+
+fn paint_background(ui: &mut egui::Ui, rect: egui::Rect, bg: Option<&egui::TextureHandle>) {
+    let painter = ui.painter_at(rect);
+    if let Some(tex) = bg {
+        let tex_size = tex.size_vec2();
+        // cover
+        let scale = (rect.width() / tex_size.x).max(rect.height() / tex_size.y);
+        let size = tex_size * scale;
+        let img_rect = egui::Rect::from_center_size(rect.center(), size);
+        painter.image(tex.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::from_gray(160));
+    } else {
+        painter.rect_filled(rect, 0u8, egui::Color32::from_rgb(11, 10, 36));
+    }
+
+    // Vignette / sombreado para legibilidad
+    let top = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.25));
+    painter.rect_filled(top, 0u8, egui::Color32::from_rgba_unmultiplied(6, 5, 22, 140));
+    let bottom = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - rect.height() * 0.55), rect.max);
+    painter.rect_filled(bottom, 0u8, egui::Color32::from_rgba_unmultiplied(6, 5, 22, 185));
+    let left = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + rect.width() * 0.55, rect.max.y));
+    painter.rect_filled(left, 0u8, egui::Color32::from_rgba_unmultiplied(6, 5, 22, 90));
+}
+
+impl LauncherApp {
+    fn ui_main(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        // Header
+        let header_h = 42.0;
+        let header_rect = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + header_h));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+            ui.horizontal(|ui| {
+                pill_label(ui, "FN LAUNCHER");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.logged {
+                        if pill_button(ui, "Salir").clicked() {
+                            self.do_logout();
+                        }
+                        if pill_button(ui, "Opciones").clicked() {
+                            self.settings_draft = self.settings.clone();
+                            self.confirm_uninstall = false;
+                            self.view = View::Settings;
+                        }
+
+                        pill_label(ui, &format!("Conectado como {}", self.user));
+                    }
+                });
+            });
+        });
+
+        // Footer
+        let footer_h = 28.0;
+        let footer_rect = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - footer_h), rect.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("FN LAUNCHER · LANZADOR PERSONAL").size(11.0).color(egui::Color32::from_rgb(124, 122, 163)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new("SERVICIOS DE EPIC CONECTADOS").size(11.0).color(egui::Color32::from_rgb(124, 122, 163)));
+                });
+            });
+        });
+
+        // Hero (abajo-izquierda) anclado sobre el footer, layout normal (arriba -> abajo)
+        let anchor_pos = egui::pos2(rect.min.x + 16.0, rect.max.y - footer_h - 18.0);
+        egui::Area::new(egui::Id::new("hero_area"))
+            .fixed_pos(anchor_pos)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .order(egui::Order::Middle)
+            .show(ui.ctx(), |ui| {
+                ui.set_max_width(720.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                self.ui_hero(ui);
+            });
+    }
+
+    fn ui_hero(&mut self, ui: &mut egui::Ui) {
+        let cyan = egui::Color32::from_rgb(79, 216, 255);
+        let muted = egui::Color32::from_rgb(155, 154, 192);
+
+        if self.screen == Screen::Loading {
+            ui.label(egui::RichText::new("CARGANDO…").color(cyan).size(13.0).strong());
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("FORTNITE").size(96.0).strong().italics().color(egui::Color32::WHITE));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Preparando el launcher.").size(15.0).color(muted));
+            return;
+        }
+
+        let (eyebrow, hint) = if !self.logged {
+            (
+                "EPIC GAMES · INICIA SESIÓN".to_string(),
+                if self.connecting_login {
+                    "Detectando tu cuenta de Epic Games…".to_string()
+                } else {
+                    "Inicia sesión en la ventana de Epic: tu cuenta se detecta sola, sin copiar ningún código.".to_string()
+                },
+            )
+        } else if self.installed {
+            let mut h = if self.update_available {
+                "Hay una actualización disponible · ".to_string()
+            } else {
+                String::new()
+            };
+            if !self.version.is_empty() {
+                h.push_str(&format!("Versión {}", self.version));
+            }
+            ("EPIC GAMES · INSTALADO".to_string(), h)
+        } else {
+            (
+                "EPIC GAMES · LISTO PARA INSTALAR".to_string(),
+                "Se abrirá el asistente de instalación para elegir la carpeta y el idioma.".to_string(),
+            )
+        };
+
+        // Orden natural (arriba -> abajo): eyebrow, título/logo, subtítulo, acciones, hint
+        ui.label(egui::RichText::new(eyebrow).color(cyan).size(13.0).strong());
+        ui.add_space(2.0);
+
+        // Logo o título
+        if let Some(tex) = self.logo_tex.as_ref() {
+            let size = tex.size_vec2();
+            let max_w = 520.0;
+            let max_h = 130.0;
+            let scale = (max_w / size.x).min(max_h / size.y).min(1.0);
+            let draw = size * scale;
+            ui.add(egui::Image::new(tex).fit_to_exact_size(draw));
+        } else {
+            ui.label(
+                egui::RichText::new("FORTNITE")
+                    .size(96.0)
+                    .strong()
+                    .italics()
+                    .color(egui::Color32::WHITE),
+            );
+        }
+
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new("GRATIS · BATTLE ROYALE").size(15.0).color(muted));
+        ui.add_space(14.0);
+
+        // Acciones / progreso
+        if let Some(op) = self.busy_op.clone() {
+            self.ui_progress(ui, &op);
+        } else {
+            self.ui_actions(ui);
+        }
+
+        ui.add_space(10.0);
+        ui.add(egui::Label::new(
+            egui::RichText::new(&hint).size(14.0).color(egui::Color32::from_rgb(160, 158, 196)),
+        ).wrap());
+    }
+
+    fn ui_actions(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if !self.logged {
+                let label = if self.connecting_login { "CONECTANDO CON EPIC…" } else { "INICIAR SESIÓN CON EPIC" };
+                let btn = primary_button(ui, label, !self.connecting_login);
+                if btn.clicked() {
+                    self.start_login();
+                }
+            } else if self.installed {
+                if self.playing {
+                    let _ = primary_button(ui, "EN EJECUCIÓN…", false);
+                } else {
+                    if primary_button(ui, "JUGAR FORTNITE", true).clicked() {
+                        self.play();
+                    }
+                }
+                if self.update_available && !self.playing {
+                    if secondary_button(ui, "ACTUALIZAR").clicked() {
+                        self.start_op("update", None);
+                    }
+                }
+            } else {
+                if primary_button(ui, "INSTALAR FORTNITE", true).clicked() {
+                    self.settings_draft = self.settings.clone();
+                    self.view = View::InstallWizard;
+                }
+            }
+        });
+    }
+
+    fn ui_progress(&mut self, ui: &mut egui::Ui, op: &str) {
+        let cyan = egui::Color32::from_rgb(79, 216, 255);
+        let title = if self.paused { "EN PAUSA" } else { op_label(op) };
+        ui.label(egui::RichText::new(title).color(cyan).size(13.0).strong());
+        ui.add_space(6.0);
+
+        // Barra de progreso
+        let bar_w = 420.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 10.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 5u8, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36));
+        let fill_w = (bar_w * (self.pct / 100.0)).clamp(0.0, bar_w);
+        if fill_w > 0.0 {
+            let fill = egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, 10.0));
+            ui.painter().rect_filled(fill, 5u8, egui::Color32::from_rgb(110, 100, 255));
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("{:.1}%", self.pct)).color(egui::Color32::from_rgb(207, 205, 240)).size(14.0));
+            ui.add_space(220.0);
+            if !self.eta.is_empty() {
+                ui.label(egui::RichText::new(format!("Quedan {}", self.eta)).color(egui::Color32::from_rgb(207, 205, 240)).size(14.0));
+            }
+        });
+        if !self.detail.is_empty() {
+            ui.label(egui::RichText::new(&self.detail).size(13.0).color(egui::Color32::from_rgb(169, 167, 207)));
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if self.paused {
+                if secondary_button(ui, "Reanudar").clicked() {
+                    let op = self.last_op.clone();
+                    self.start_op(&op, None);
+                }
+            } else {
+                if secondary_button(ui, "Pausar").clicked() {
+                    self.pause_op();
+                }
+            }
+            if secondary_button(ui, "Cancelar").clicked() {
+                self.cancel_op();
+            }
+        });
+    }
+
+    fn ui_install_wizard(&mut self, ctx: &egui::Context) {
+        if self.view != View::InstallWizard {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Instalar Fortnite")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(440.0);
+                ui.label(egui::RichText::new("Elige dónde instalarlo y el idioma del juego.").color(egui::Color32::from_rgb(155, 154, 192)));
+                ui.add_space(8.0);
+
+                ui.label(egui::RichText::new("CARPETA").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.settings_draft.install_dir).desired_width(300.0));
+                    if ui.button("Examinar").clicked() {
+                        self.pick_folder();
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("IDIOMA").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
+                lang_combo(ui, "lang_wiz", &mut self.settings_draft.language);
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        self.view = View::Main;
+                    }
+                    if primary_button(ui, "Instalar", true).clicked() {
+                        let dir = self.settings_draft.install_dir.clone();
+                        let lang = self.settings_draft.language.clone();
+                        self.settings.language = lang.clone();
+                        self.settings.install_dir = dir.clone();
+                        config::save(&self.settings);
+                        self.view = View::Main;
+                        self.start_op("install", Some(dir));
+                    }
+                });
+            });
+        if !open {
+            self.view = View::Main;
+        }
+    }
+
+    fn ui_settings(&mut self, ctx: &egui::Context) {
+        if self.view != View::Settings {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Opciones")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(500.0);
+                ui.label(egui::RichText::new("Ajustes de descarga y lanzamiento de Fortnite.").color(egui::Color32::from_rgb(155, 154, 192)));
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("IDIOMA").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
+                        lang_combo(ui, "lang_set", &mut self.settings_draft.language);
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("HILOS DE DESCARGA (0 = AUTO)").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_workers).range(0..=64));
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.settings_draft.no_https, "Descargar sin HTTPS");
+                ui.checkbox(&mut self.settings_draft.skip_version_check, "Omitir comprobación de versión al jugar");
+
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("ARGUMENTOS DE LANZAMIENTO").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
+                ui.add(egui::TextEdit::singleline(&mut self.settings_draft.launch_args).desired_width(460.0).hint_text("-windowed"));
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                if self.installed {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Abrir carpeta del juego").clicked() { self.open_install_dir(); }
+                        if ui.button("Abrir registros").clicked() { self.open_logs(); }
+                        if ui.button("Reparar archivos").clicked() {
+                            self.view = View::Main;
+                            self.start_op("repair", None);
+                        }
+                        let uninstall_label = if self.confirm_uninstall { "¿Seguro? Pulsa de nuevo" } else { "Desinstalar" };
+                        let btn = egui::Button::new(egui::RichText::new(uninstall_label).color(egui::Color32::from_rgb(255, 160, 170)));
+                        if ui.add(btn).clicked() {
+                            if self.confirm_uninstall {
+                                self.confirm_uninstall = false;
+                                self.view = View::Main;
+                                self.uninstall();
+                            } else {
+                                self.confirm_uninstall = true;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+
+                ui.horizontal(|ui| {
+                    if ui.button("Cerrar").clicked() {
+                        self.view = View::Main;
+                    }
+                    if primary_button(ui, "Guardar", true).clicked() {
+                        self.settings = self.settings_draft.clone();
+                        config::save(&self.settings);
+                        self.view = View::Main;
+                    }
+                });
+            });
+        if !open {
+            self.view = View::Main;
+        }
+    }
+
+}
+
+/* =========================
+ *  Small UI widgets
+ * ========================= */
+
+fn pill_label(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgba_unmultiplied(18, 16, 48, 150))
+        .stroke(egui::Stroke::new(1.0f32, egui::Color32::from_rgba_unmultiplied(165, 155, 255, 70)))
+        .corner_radius(egui::CornerRadius::same(18))
+        .inner_margin(egui::Margin::symmetric(14i8, 6i8))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).color(egui::Color32::WHITE).size(13.0).strong());
+        });
+}
+
+fn pill_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let btn = egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE).size(13.0))
+        .fill(egui::Color32::from_rgba_unmultiplied(18, 16, 48, 150))
+        .stroke(egui::Stroke::new(1.0f32, egui::Color32::from_rgba_unmultiplied(165, 155, 255, 70)))
+        .corner_radius(egui::CornerRadius::same(18));
+    ui.add(btn)
+}
+
+fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(text).color(egui::Color32::WHITE).size(20.0).strong(),
+    )
+    .fill(egui::Color32::from_rgb(99, 92, 235))
+    .stroke(egui::Stroke::new(1.0f32, egui::Color32::from_rgba_unmultiplied(190, 180, 255, 140)))
+    .corner_radius(egui::CornerRadius::same(12))
+    .min_size(egui::vec2(220.0, 54.0));
+    ui.add_enabled(enabled, btn)
+}
+
+fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let btn = egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE).size(14.0))
+        .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20))
+        .stroke(egui::Stroke::new(1.0f32, egui::Color32::from_rgba_unmultiplied(165, 155, 255, 70)))
+        .corner_radius(egui::CornerRadius::same(10))
+        .min_size(egui::vec2(0.0, 36.0));
+    ui.add(btn)
+}
+
+fn op_label(op: &str) -> &'static str {
+    match op {
+        "install" => "INSTALANDO FORTNITE",
+        "update" => "ACTUALIZANDO FORTNITE",
+        "repair" => "REPARANDO ARCHIVOS",
+        _ => "TRABAJANDO",
+    }
+}
+
+fn lang_combo(ui: &mut egui::Ui, id: &str, value: &mut String) {
+    let label = match value.as_str() {
+        "es-MX" => "Español (México)",
+        "en" => "English",
+        "fr" => "Français",
+        "de" => "Deutsch",
+        "it" => "Italiano",
+        "pt-BR" => "Português (Brasil)",
+        "ja" => "日本語",
+        _ => "Español",
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(value, "es".into(), "Español");
+            ui.selectable_value(value, "es-MX".into(), "Español (México)");
+            ui.selectable_value(value, "en".into(), "English");
+            ui.selectable_value(value, "fr".into(), "Français");
+            ui.selectable_value(value, "de".into(), "Deutsch");
+            ui.selectable_value(value, "it".into(), "Italiano");
+            ui.selectable_value(value, "pt-BR".into(), "Português (Brasil)");
+            ui.selectable_value(value, "ja".into(), "日本語");
+        });
+}
