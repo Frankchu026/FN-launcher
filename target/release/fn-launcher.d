@@ -1,1 +1,0 @@
-C:\Users\Fran\Desktop\fn-launcher\target\release\fn-launcher.exe: C:\Users\Fran\Desktop\fn-launcher\assets\bin\legendary.exe C:\Users\Fran\Desktop\fn-launcher\src\config.rs C:\Users\Fran\Desktop\fn-launcher\src\legendary.rs C:\Users\Fran\Desktop\fn-launcher\src\main.rs

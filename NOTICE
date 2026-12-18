@@ -1,5 +1,4 @@
 FN Launcher — GPL-3.0-only.
-Contiene lógica portada a Rust a partir de Heroic Games Launcher
-(https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher), GPL-3.0.
-Incluye Legendary (fork de Heroic, https://github.com/Heroic-Games-Launcher/legendary, GPL-3.0), sin modificar, en assets/bin/legendary.exe (SHA-256 ec1ad2d19d44e07b2b0330191c300979f102c509f2a889708099f453c5188f20, versión 0.20.43).
+Contiene lógica portada a Rust bajo licencia GPL-3.0.
+Incluye Legendary (GPL-3.0), sin modificar, en assets/bin/legendary.exe (SHA-256 ec1ad2d19d44e07b2b0330191c300979f102c509f2a889708099f453c5188f20, versión 0.20.43).
 Fortnite y Epic Games son marcas de Epic Games, Inc.; este proyecto no está afiliado a Epic.

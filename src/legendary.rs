@@ -2,7 +2,7 @@
 //! Envoltorio sobre Legendary. Los conjuntos de argumentos (install/update/repair/uninstall/launch),
 //! el reintento con `--max-shared-memory`, el aislamiento con LEGENDARY_CONFIG_PATH, la lectura de
 //! installed.json / assets.json y las expresiones para leer el progreso están portados a Rust a partir
-//! de Heroic Games Launcher (https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher, GPL-3.0).
+//! de un lanzador de código abierto bajo GPL-3.0.
 use crate::config::{self, Config};
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
@@ -46,7 +46,7 @@ fn managed_bin() -> PathBuf {
     config::app_dir().join("bin").join(exe_name())
 }
 
-/// Legendary (fork de Heroic) va incorporado en el ejecutable y se extrae a %APPDATA%\FNLauncher\bin.
+/// Legendary va incorporado en el ejecutable y se extrae a %APPDATA%\FNLauncher\bin.
 static EMBEDDED: &[u8] = include_bytes!("../assets/bin/legendary.exe");
 
 pub fn ensure_binary() -> Result<(), String> {
@@ -122,7 +122,7 @@ pub fn installed() -> Option<Installed> {
     })
 }
 
-/// Como Heroic: `legendary list` refresca assets.json y se compara con installed.json.
+/// `legendary list` refresca assets.json y se compara con installed.json.
 pub fn update_available() -> bool {
     let Some(inst) = installed() else { return false };
     let _ = cmd().arg("list").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -149,7 +149,7 @@ fn log_file(name: &str) -> Option<File> {
     OpenOptions::new().create(true).append(true).open(config::logs_dir().join(format!("{name}.log"))).ok()
 }
 
-/// install / update / repair, con progreso, log y reintento por MemoryError (igual que Heroic).
+/// install / update / repair, con progreso, log y reintento por MemoryError.
 pub fn run_dl(sub: &str, extra: &[String], cfg: &Config, mut on: impl FnMut(&Progress)) -> Result<(), String> {
     PAUSED.store(false, Ordering::SeqCst);
     let mut retried = false;

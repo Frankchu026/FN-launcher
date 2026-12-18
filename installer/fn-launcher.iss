@@ -7,7 +7,7 @@
 AppId={{B6F3C1A2-7D54-4E0B-9C1A-5F2E8A9D3B71}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppPublisher={#AppName}
+AppPublisher=Frankchu026
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes

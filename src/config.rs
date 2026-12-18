@@ -9,7 +9,7 @@ pub struct Config {
     pub language: String,
     /// 0 = automático (--max-workers)
     pub max_workers: u32,
-    /// --no-https (igual que "downloadNoHttps" en Heroic)
+    /// --no-https (descarga sin HTTPS)
     pub no_https: bool,
     pub skip_version_check: bool,
     pub launch_args: String,
@@ -35,7 +35,7 @@ pub fn app_dir() -> PathBuf {
     p
 }
 
-/// Configuración de Legendary aislada de la del usuario (como hace Heroic con LEGENDARY_CONFIG_PATH).
+/// Configuración de Legendary aislada de la del usuario mediante LEGENDARY_CONFIG_PATH.
 pub fn legendary_dir() -> PathBuf {
     let p = app_dir().join("legendary");
     let _ = std::fs::create_dir_all(&p);
