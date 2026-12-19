@@ -11,13 +11,10 @@ Lanzador ligero de Fortnite escrito en Rust. La interfaz es completamente nativa
 
 ## Funciones
 
-- Inicio de sesión con Epic: se abre solo la ventana de login y la sesión se detecta automáticamente, sin copiar códigos.
+- Inicio de sesión con Epic: se abre solo la ventana de login y la sesión se detecta automáticamente.
 - Instalar Fortnite eligiendo carpeta e idioma, con asistente nativo.
 - Progreso de descarga con porcentaje, velocidad, disco, ETA y opciones de pausar/reanudar/cancelar.
 - Actualizar, reparar archivos y desinstalar.
-- Abrir la carpeta del juego y los registros.
-- Ajustes: idioma, hilos de descarga, descarga sin HTTPS, omisión de comprobación de versión y argumentos de lanzamiento.
-- Un solo usuario por instalación: **Salir** cierra la sesión actual.
 
 ## Cómo funciona
 
