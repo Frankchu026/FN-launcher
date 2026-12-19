@@ -6,7 +6,7 @@
 
 **Desarrollador: Frankchu026**
 
-Lanzador ligero de Fortnite escrito en Rust. La interfaz es completamente nativa (egui/eframe): no hay HTML ni WebView2 en la ventana principal. WebView2 se usa **únicamente** en la ventana de inicio de sesión de Epic, que se abre como proceso independiente y se cierra en cuanto se obtiene la sesión. No se muestra ninguna ventana de consola en ningún momento.
+Lanzador ligero de Fortnite escrito en Rust. La interfaz es completamente nativa (egui/eframe): no hay HTML ni WebView2 en la ventana principal. WebView2 se usa **únicamente** en la ventana de inicio de sesión de Epic, que se abre como proceso independiente y se cierra en cuanto se obtiene la sesión.
 
 ## Funciones
 
