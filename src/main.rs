@@ -995,7 +995,7 @@ impl LauncherApp {
         let footer_rect = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - footer_h), rect.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("FN LAUNCHER-LANZADOR EXCLUSIVO Fortnite").size(11.0).color(egui::Color32::from_rgb(124, 122, 163)));
+                ui.label(egui::RichText::new("FN LAUNCHER - LANZADOR EXCLUSIVO FORTNITE").size(11.0).color(egui::Color32::from_rgb(124, 122, 163)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new("SERVICIOS DE EPIC CONECTADOS").size(11.0).color(egui::Color32::from_rgb(124, 122, 163)));
                 });
