@@ -224,9 +224,11 @@ mod tests {
 
     #[test]
     fn compara_versiones() {
-        assert!(is_newer("0.6.0", CURRENT_VERSION));
-        assert!(!is_newer("0.5.0", CURRENT_VERSION));
-        assert!(!is_newer("v0.4.9", CURRENT_VERSION));
+        // La versión depende del Cargo.toml vigente; comprobamos con valores
+        // calculados a partir de ella para que el test no se rompa al hacer bump.
+        assert!(is_newer("999.0.0", CURRENT_VERSION));
+        assert!(!is_newer(CURRENT_VERSION, CURRENT_VERSION));
+        assert!(!is_newer("0.0.1", CURRENT_VERSION));
     }
 
     #[test]

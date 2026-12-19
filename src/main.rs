@@ -221,7 +221,7 @@ enum AppMsg {
     LoginFinished(Result<(), String>),
     FolderPicked(String),
     OpFinished { op: String, result: Result<(), String> },
-    LauncherUpdateCheck(Result<Option<updater::LauncherUpdate>, String>),
+    LauncherUpdateCheck { res: Result<Option<updater::LauncherUpdate>, String>, manual: bool },
     LauncherUpdateStatus(String),
     LauncherUpdateDone(Result<(), String>),
 }
@@ -341,7 +341,7 @@ impl LauncherApp {
             let tx_up = app.tx.clone();
             std::thread::spawn(move || {
                 let res = updater::check_latest();
-                let _ = tx_up.send(AppMsg::LauncherUpdateCheck(res));
+                let _ = tx_up.send(AppMsg::LauncherUpdateCheck { res, manual: false });
             });
         }
 
@@ -448,20 +448,31 @@ impl LauncherApp {
                         }
                     }
                 }
-                AppMsg::LauncherUpdateCheck(res) => {
+                AppMsg::LauncherUpdateCheck { res, manual } => {
                     self.launcher_update_busy = false;
                     self.last_update_check = Instant::now();
                     match res {
                         Ok(Some(u)) => {
+                            self.launcher_update_status = None;
                             // Avisar, pero no instalar hasta que el usuario lo confirme.
-                            if self.update_dismissed_version.as_deref() != Some(u.version.as_str()) {
+                            if manual || self.update_dismissed_version.as_deref() != Some(u.version.as_str()) {
                                 self.update_notification = true;
                             }
+                            self.toast(format!("Nueva versión disponible: v{}", u.version));
                             self.launcher_update = Some(u);
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            self.launcher_update_status = None;
+                            if manual {
+                                self.toast(format!("Ya tienes la última versión (v{}).", updater::CURRENT_VERSION));
+                            }
+                        }
                         Err(e) => {
+                            self.launcher_update_status = None;
                             updater::log_line(&format!("Error al comprobar actualizaciones: {e}"));
+                            if manual {
+                                self.toast(format!("No se pudo buscar actualizaciones: {e}"));
+                            }
                         }
                     }
                 }
@@ -518,15 +529,22 @@ impl LauncherApp {
     }
 
     fn check_launcher_update_async(&mut self) {
+        self.check_launcher_update(false);
+    }
+
+    fn check_launcher_update(&mut self, manual: bool) {
         if self.launcher_update_busy {
             return;
         }
         self.launcher_update_busy = true;
         self.last_update_check = Instant::now();
+        if manual {
+            self.launcher_update_status = Some("Buscando actualizaciones…".into());
+        }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = updater::check_latest();
-            let _ = tx.send(AppMsg::LauncherUpdateCheck(res));
+            let _ = tx.send(AppMsg::LauncherUpdateCheck { res, manual });
         });
     }
 
@@ -534,7 +552,7 @@ impl LauncherApp {
     /// aunque ya se hubiera pulsado "Más tarde" para esa versión.
     fn check_launcher_update_manual(&mut self) {
         self.update_dismissed_version = None;
-        self.check_launcher_update_async();
+        self.check_launcher_update(true);
     }
 
     fn start_launcher_update(&mut self) {
