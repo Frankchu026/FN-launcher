@@ -54,6 +54,45 @@ fn managed_bin() -> PathBuf {
 // la versión cacheada; el tamaño del exe es idéntico al original.
 static EMBEDDED: &[u8] = include_bytes!("../assets/bin/legendary.exe");
 
+/// Caché de versión incluida en el launcher. Sin este archivo, Legendary
+/// consulta api.legendary.gl (certificado self-signed) incluso con `force=False`.
+static VERSION_JSON: &str = include_str!("../assets/bin/version.json");
+
+fn now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+/// Crea la configuración y la caché si faltan o están caducadas (>12 h).
+fn ensure_cache() {
+    let dir = config::legendary_dir();
+    let _ = fs::create_dir_all(&dir);
+    let cfg = dir.join("config.ini");
+    if !cfg.exists() {
+        let _ = fs::write(
+            &cfg,
+            "[Legendary]\ndisable_update_check = true\ndisable_update_notice = true\n",
+        );
+    }
+    let vp = dir.join("version.json");
+    let fresh = fs::read_to_string(&vp)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["last_update"].as_f64())
+        .map(|t| now_secs() - t < 12.0 * 3600.0)
+        .unwrap_or(false);
+    if !fresh {
+        if let Ok(mut v) = serde_json::from_str::<Value>(VERSION_JSON) {
+            v["last_update"] = serde_json::json!(now_secs());
+            if let Ok(s) = serde_json::to_string(&v) {
+                let _ = fs::write(&vp, s);
+            }
+        }
+    }
+}
+
 pub fn ensure_binary() -> Result<(), String> {
     let dest = managed_bin();
     if fs::metadata(&dest).map(|m| m.len()).ok() == Some(EMBEDDED.len() as u64) {
@@ -70,6 +109,7 @@ fn bin() -> PathBuf {
 }
 
 fn cmd() -> Command {
+    ensure_cache();
     let mut c = Command::new(bin());
     c.env("LEGENDARY_CONFIG_PATH", config::legendary_dir());
     #[cfg(windows)]

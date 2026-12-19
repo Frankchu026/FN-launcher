@@ -461,7 +461,9 @@ impl LauncherApp {
     }
 
     fn poll_messages(&mut self, ctx: &egui::Context) {
+        let mut got_msg = false;
         while let Ok(msg) = self.rx.try_recv() {
+            got_msg = true;
             match msg {
                 AppMsg::Assets { bg, logo } => {
                     self.bg_bytes = bg;
@@ -481,6 +483,7 @@ impl LauncherApp {
                     self.busy_op = None;
                     self.paused = false;
                     self.screen = Screen::Ready;
+                    ctx.request_repaint();
                     if self.installed {
                         self.check_update_async();
                     }
@@ -607,6 +610,11 @@ impl LauncherApp {
                     }
                 }
             }
+        }
+        // Forzar repintado cuando llega un mensaje de fondo para que el botón
+        // (p. ej. tras login) refleje el nuevo estado sin esperar a hover.
+        if got_msg {
+            ctx.request_repaint();
         }
     }
 
