@@ -1,6 +1,6 @@
 [package]
 name = "fn-launcher"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Launcher ligero solo de Fortnite basado en Legendary"
 license = "GPL-3.0-only"

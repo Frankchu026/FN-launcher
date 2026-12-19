@@ -20,7 +20,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            install_dir: "C:\\Games".into(),
+            install_dir: "C:\\Games\\FN".into(),
             language: "es".into(),
             max_workers: 0,
             no_https: false,
