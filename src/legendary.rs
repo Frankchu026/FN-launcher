@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const APP: &str = "Fortnite";
 
@@ -47,6 +48,10 @@ fn managed_bin() -> PathBuf {
 }
 
 /// Legendary va incorporado en el ejecutable y se extrae a %APPDATA%\FNLauncher\bin.
+// Binario parcheado: `auth`/`status` de Legendary fuerzan una consulta a
+// api.legendary.gl que puede fallar (certificado/red) y abortar antes de
+// usar el código de Epic. El parche desactiva ese `force=True` para que use
+// la versión cacheada; el tamaño del exe es idéntico al original.
 static EMBEDDED: &[u8] = include_bytes!("../assets/bin/legendary.exe");
 
 pub fn ensure_binary() -> Result<(), String> {
@@ -84,10 +89,38 @@ fn spawn_err(e: std::io::Error) -> String {
 }
 
 pub fn account() -> Result<Option<String>, String> {
-    let out = cmd().args(["status", "--json"]).stdin(Stdio::null()).output().map_err(spawn_err)?;
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    let name = v["account"].as_str().unwrap_or("");
-    if name.is_empty() || name.contains("not logged in") { Ok(None) } else { Ok(Some(name.to_string())) }
+    // `legendary status --json` consulta api.legendary.gl al arrancar y puede
+    // fallar por certificado/proxy aunque la sesión sea válida. user.json es
+    // la fuente real de la sesión, así que lo leemos directamente.
+    let v = read_json("user.json");
+    let name = v["displayName"].as_str().unwrap_or("").trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if let Some(exp) = v["refresh_expires_at"].as_str() {
+        if !refresh_token_valid(exp) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(name.to_string()))
+}
+
+/// `refresh_expires_at` viene como `2027-12-19T17:29:10.577Z` (UTC).
+fn refresh_token_valid(exp: &str) -> bool {
+    let num = |a: usize, b: usize| exp.get(a..b).and_then(|s| s.parse::<i64>().ok());
+    let (Some(y), Some(m), Some(d), Some(h), Some(min)) = (
+        num(0, 4), num(5, 7), num(8, 10), num(11, 13), num(14, 16),
+    ) else {
+        return true;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let (ny, nm, nd) = crate::civil_from_days(now.div_euclid(86400));
+    let sod = now.rem_euclid(86400);
+    let now_key = (ny, nm as i64, nd as i64, sod / 3600, (sod % 3600) / 60);
+    (y, m, d, h, min) > now_key
 }
 
 /// Acepta el código suelto, o el JSON de Epic con `authorizationCode`.
@@ -99,7 +132,29 @@ pub fn login(input: &str) -> Result<(), String> {
         .unwrap_or_else(|| t.trim_matches('"').to_string());
     if code.is_empty() || code == "null" { return Err("Código no válido.".into()); }
     let out = cmd().args(["auth", "--code", &code]).stdin(Stdio::null()).output().map_err(spawn_err)?;
-    if out.status.success() { Ok(()) } else { Err("Código no válido o caducado.".into()) }
+    let err = String::from_utf8_lossy(&out.stderr);
+    // Legendary devuelve 0 aunque `auth --code` falle, así que hay que mirar
+    // también el log: estos mensajes salen por stderr.
+    let network_err = err.contains("CERTIFICATE_VERIFY_FAILED")
+        || err.contains("SSLError")
+        || err.contains("MaxRetryError")
+        || err.contains("ConnectionError");
+    let auth_failed = err.contains("Login attempt failed")
+        || err.contains("Logging in failed")
+        || err.contains("InvalidCredentialsError")
+        || err.contains("authorization_code_not_found")
+        || err.contains("authorization_code_expired");
+    if out.status.success() && !network_err && !auth_failed {
+        return Ok(());
+    }
+    crate::updater::log_line(&format!(
+        "login falló: {}",
+        err.lines().take(12).collect::<Vec<_>>().join(" | ")
+    ));
+    if network_err {
+        return Err("No se pudo conectar con Epic. Revisa tu conexi\u{f3}n o certificados.".into());
+    }
+    Err("Código no válido o caducado.".into())
 }
 
 pub fn logout() {
@@ -150,17 +205,16 @@ fn log_file(name: &str) -> Option<File> {
 }
 
 /// install / update / repair, con progreso, log y reintento por MemoryError.
-pub fn run_dl(sub: &str, extra: &[String], cfg: &Config, mut on: impl FnMut(&Progress)) -> Result<(), String> {
+pub fn run_dl(sub: &str, extra: &[String], cfg: &Config, on: impl FnMut(&Progress)) -> Result<(), String> {
+    run_dl_app(sub, APP, extra, cfg, on)
+}
+
+pub fn run_dl_app(sub: &str, app: &str, extra: &[String], _cfg: &Config, mut on: impl FnMut(&Progress)) -> Result<(), String> {
     PAUSED.store(false, Ordering::SeqCst);
     let mut retried = false;
     loop {
-        let mut args: Vec<String> = vec![sub.into(), APP.into(), "-y".into(), "--skip-sdl".into()];
+        let mut args: Vec<String> = vec![sub.into(), app.into(), "-y".into(), "--skip-sdl".into()];
         args.extend(extra.iter().cloned());
-        if cfg.max_workers > 0 {
-            args.push("--max-workers".into());
-            args.push(cfg.max_workers.to_string());
-        }
-        if cfg.no_https { args.push("--no-https".into()); }
         if retried {
             args.push("--max-shared-memory".into());
             args.push("5000".into());
@@ -206,8 +260,118 @@ pub fn run_dl(sub: &str, extra: &[String], cfg: &Config, mut on: impl FnMut(&Pro
     }
 }
 
-pub fn install_args(dir: &str) -> Vec<String> {
-    ["--platform", "Windows", "--base-path", dir, "--skip-dlcs"].iter().map(|s| s.to_string()).collect()
+/// DLCs de Fortnite que se pueden instalar por separado.
+pub const DLC_LEGO: &str = "d8f7763e07d74c209d760a679f9ed6ac";
+pub const DLC_OG: &str = "6c914d2868bc4595a470c0edf7544c84";
+
+/// Archivos opcionales de alta calidad junto con los componentes básicos.
+/// Componentes basicos (calidad baja), sin recursos opcionales de alta resolucion.
+const BASE_TAGS: &[&str] = &[
+    "",
+    "CosmeticPreInstall",
+    "DefaultGameplayChunk",
+    "Encrypted",
+    "FatCosmo",
+    "FNOne",
+    "FortniteBR",
+    "FortniteBREpicOnDemand",
+    "FortniteBRHighOnDemand",
+    "FortniteBRHighOptionalInstall",
+    "FortniteBRHighOptionalInstallPlaceholder",
+    "FortniteBROnDemand",
+    "FortniteBRSharedIAD_DisableSharedIAD",
+    "FortniteBRSharedIAD_EnableSharedIAD",
+    "FortniteCatchAll",
+    "FrontEnd",
+    "GFP_BaseInstallRoot",
+    "GFP_BlitzRoot",
+    "GFP_BlitzRootSharedIAD_DisableSharedIAD",
+    "GFP_BlitzRootSharedIAD_EnableSharedIAD",
+    "GFP_BRCosmetics",
+    "GFP_BRCosmeticsInstallOnDemand",
+    "GFP_BRCosmeticsInstallOnDemandFat",
+    "GFP_BRRoot",
+    "GFP_CreativeRoot",
+    "GFP_CreativeRootCreativeIAD_DisableCreativeIAD",
+    "GFP_CreativeRootCreativeIAD_EnableCreativeIAD",
+    "GFP_JunoRoot",
+    "GFP_SaveTheWorldRoot",
+    "GFP_Sparks",
+    "Globals",
+    "Langde",
+    "Langes419",
+    "LangesES",
+    "Langfr",
+    "Langit",
+    "Langpl",
+    "Langru",
+    "LangzhCN",
+    "Startup",
+    "UnusedOldEarlyStartupPatcherChunk",
+];
+
+/// Recursos opcionales (texturas y demas archivos de alta calidad).
+const HIGH_QUALITY_TAGS: &[&str] = &[
+    "CosmeticPreInstallOptional",
+    "DefaultGameplayChunkOptional",
+    "EncryptedOptional",
+    "FatCosmoOptional",
+    "FNOneOptional",
+    "FortniteBROnDemandOptional",
+    "FortniteBROptional",
+    "FortniteCatchAllOptional",
+    "FrontEndOptional",
+    "GFP_BaseInstallRootOptional",
+    "GFP_BlitzRootOptional",
+    "GFP_BRCosmeticsOptional",
+    "GFP_BRRootOptional",
+    "GFP_CreativeRootOptional",
+    "GFP_JunoRootOptional",
+    "GFP_SaveTheWorldRootOptional",
+    "GFP_SparksOptional",
+    "LangdeOptional",
+    "Langes419Optional",
+    "LangesESOptional",
+    "LangfrOptional",
+    "LangitOptional",
+    "LangplOptional",
+    "LangruOptional",
+    "LangzhCNOptional",
+    "StartupOptional",
+];
+
+pub fn install_args(dir: &str, high_quality: bool, all_dlcs: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--platform".into(),
+        "Windows".into(),
+        "--base-path".into(),
+        dir.into(),
+    ];
+    if all_dlcs {
+        args.push("--with-dlcs".into());
+    } else {
+        args.push("--skip-dlcs".into());
+    }
+    let tags: Vec<&str> = if high_quality {
+        BASE_TAGS.iter().chain(HIGH_QUALITY_TAGS.iter()).copied().collect()
+    } else {
+        BASE_TAGS.to_vec()
+    };
+    for tag in tags {
+        args.push("--install-tag".into());
+        args.push(tag.into());
+    }
+    args
+}
+
+pub fn dlc_args(dir: &str) -> Vec<String> {
+    vec![
+        "--platform".into(),
+        "Windows".into(),
+        "--base-path".into(),
+        dir.into(),
+        "--skip-dlcs".into(),
+    ]
 }
 
 pub fn uninstall() -> Result<(), String> {
@@ -236,4 +400,16 @@ pub fn launch(cfg: &Config) -> Result<Child, String> {
     for a in cfg.launch_args.split_whitespace() { c.arg(a); }
     let err = log_file("launch").map(Stdio::from).unwrap_or_else(Stdio::null);
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(err).spawn().map_err(spawn_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caducidad_token_refresco() {
+        assert!(refresh_token_valid("2099-12-31T23:59:59.000Z"));
+        assert!(!refresh_token_valid("2000-01-01T00:00:00.000Z"));
+        assert!(refresh_token_valid("formato-desconocido"));
+    }
 }

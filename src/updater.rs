@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const API_LATEST: &str = "https://api.github.com/repos/Frankchu026/FN-launcher/releases/latest";
 const SETUP_NAME: &str = "FN-Launcher-Setup.exe";
 const HASH_NAME: &str = "FN-Launcher-Setup.exe.sha256";
+const EPIC_STATUS_URL: &str = "https://status.epicgames.com/api/v2/status.json";
 const PS_TLS: &str = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; ";
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -91,6 +92,25 @@ pub fn check_latest() -> Result<Option<LauncherUpdate>, String> {
     }))
 }
 
+/// Consulta el estado público de los servicios de Epic (Statuspage).
+/// Devuelve Some(true) solo si todos los sistemas están operativos.
+pub fn epic_services_online() -> Option<bool> {
+    #[derive(Deserialize)]
+    struct StatusResponse {
+        status: StatusInfo,
+    }
+    #[derive(Deserialize)]
+    struct StatusInfo {
+        indicator: String,
+    }
+
+    let body = http_json(EPIC_STATUS_URL).ok()?;
+    let body = body.trim().trim_start_matches('\u{feff}');
+    let resp: StatusResponse = serde_json::from_str(body).ok()?;
+    // Statuspage: "none" = todos los sistemas operativos.
+    Some(resp.status.indicator.eq_ignore_ascii_case("none"))
+}
+
 /// Descarga, verifica y lanza el instalador en silencio.
 /// El instalador cierra esta app y la reabre al terminar (/RESTARTAPPLICATIONS).
 pub fn install(update: &LauncherUpdate) -> Result<(), String> {
@@ -158,16 +178,25 @@ fn normalize_hash(raw: &str) -> Result<String, String> {
     Err("El hash SHA256 publicado no es válido.".into())
 }
 fn http_text(url: &str) -> Result<String, String> {
+    http_request(url, "application/vnd.github+json")
+}
+
+fn http_json(url: &str) -> Result<String, String> {
+    http_request(url, "application/json")
+}
+
+fn http_request(url: &str, accept: &str) -> Result<String, String> {
     let u = ps_str(url);
-    // Los assets pueden devolverse como byte[]: convertirlos a texto evita
-    // que PowerShell imprima "98 52 52..." en vez del hash hexadecimal.
+    let a = ps_str(accept);
+    // Algunos endpoints devuelven byte[]: convertirlos a texto evita que
+    // PowerShell imprima "98 52 52..." en vez del contenido real.
     let script = format!(
-        "$r = Invoke-WebRequest -Uri {u} -UseBasicParsing -TimeoutSec 30 -Headers @{{'User-Agent'='FN-Launcher/{v}';'Accept'='application/vnd.github+json';'Cache-Control'='no-cache'}}; $c = $r.Content; if ($c -is [byte[]]) {{ [Text.Encoding]::UTF8.GetString($c) }} else {{ [string]$c }}",
+        "$r = Invoke-WebRequest -Uri {u} -UseBasicParsing -TimeoutSec 30 -Headers @{{'User-Agent'='FN-Launcher/{v}';'Accept'={a};'Cache-Control'='no-cache'}}; $c = $r.Content; if ($c -is [byte[]]) {{ [Text.Encoding]::UTF8.GetString($c) }} else {{ [string]$c }}",
         v = CURRENT_VERSION
     );
     let body = powershell(&script)?;
     if body.trim().is_empty() {
-        return Err("GitHub devolvió una respuesta vacía.".into());
+        return Err("La respuesta HTTP está vacía.".into());
     }
     Ok(body)
 }

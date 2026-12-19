@@ -8,7 +8,86 @@ mod updater;
 
 use eframe::egui;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Color de fondo del icono de la app (morado/rosa del degradado).
+const ICON_BG: egui::Color32 = egui::Color32::from_rgb(208, 111, 204);
+
+#[derive(Clone, Copy)]
+struct Snowflake {
+    x: f32,
+    y: f32,
+    speed: f32,
+    radius: f32,
+    phase: f32,
+    alpha: u8,
+}
+
+fn new_snowflakes() -> Vec<Snowflake> {
+    let mut seed = 0x1234_5678u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 32) as f32 / u32::MAX as f32
+    };
+    let mut flakes = Vec::with_capacity(90);
+    for _ in 0..90 {
+        flakes.push(Snowflake {
+            x: next(),
+            y: next(),
+            speed: 0.025 + next() * 0.045,
+            radius: 1.0 + next() * 2.2,
+            phase: next() * std::f32::consts::TAU,
+            alpha: 110 + (next() * 110.0) as u8,
+        });
+    }
+    flakes
+}
+
+/// Días desde el epoch a (año, mes, día), algoritmo civil de Hinnant.
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let doy = doy as i64;
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (mp + if mp < 10 { 3 } else { -9 }) as u32;
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+/// Hora de España (CET, UTC+1) para estas fechas de invierno.
+fn madrid_now() -> (u32, u32, u32, u32) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+        + 3600;
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let (_, month, day) = civil_from_days(days);
+    (month, day, (sod / 3600) as u32, ((sod % 3600) / 60) as u32)
+}
+
+/// Del 19 dic 18:15 al 6 ene 20:00, hora de España.
+fn snow_season_active_at(month: u32, day: u32, minutes: u32) -> bool {
+    match (month, day) {
+        (12, 19) => minutes >= 18 * 60 + 15,
+        (12, 20..=31) => true,
+        (1, 1..=5) => true,
+        (1, 6) => minutes < 20 * 60,
+        _ => false,
+    }
+}
+
+fn snow_season_active() -> bool {
+    let (month, day, hour, minute) = madrid_now();
+    snow_season_active_at(month, day, hour * 60 + minute)
+}
 
 fn main() -> eframe::Result<()> {
     // Modo login: abre SOLO la ventana WebView2 de Epic para iniciar sesión y sale.
@@ -224,6 +303,7 @@ enum AppMsg {
     LauncherUpdateCheck { res: Result<Option<updater::LauncherUpdate>, String>, manual: bool },
     LauncherUpdateStatus(String),
     LauncherUpdateDone(Result<(), String>),
+    EpicStatus(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -258,6 +338,12 @@ struct LauncherApp {
     paused: bool,
     last_op: String,
 
+    // Preferencias del asistente de instalación
+    install_high_quality: bool,
+    install_dlc_lego: bool,
+    install_dlc_og: bool,
+    install_all_dlcs: bool,
+
     // progreso
     pct: f32,
     eta: String,
@@ -279,16 +365,23 @@ struct LauncherApp {
     update_notification: bool,
     update_dismissed_version: Option<String>,
     last_update_check: Instant,
+    epic_online: Option<bool>,
+    last_epic_status_check: Instant,
 
     // imágenes
+    // nieve
+    snowflakes: Vec<Snowflake>,
+
     bg_tex: Option<egui::TextureHandle>,
     logo_tex: Option<egui::TextureHandle>,
     bg_bytes: Option<Vec<u8>>,
     logo_bytes: Option<Vec<u8>>,
+    has_burbank_font: bool,
 }
 
 impl LauncherApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let has_burbank_font = install_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
 
         let (tx, rx) = mpsc::channel();
@@ -308,6 +401,10 @@ impl LauncherApp {
             busy_op: None,
             paused: false,
             last_op: "install".into(),
+            install_high_quality: false,
+            install_dlc_lego: false,
+            install_dlc_og: false,
+            install_all_dlcs: false,
             pct: 0.0,
             eta: String::new(),
             detail: String::new(),
@@ -322,10 +419,14 @@ impl LauncherApp {
             update_notification: false,
             update_dismissed_version: None,
             last_update_check: Instant::now(),
+            epic_online: None,
+            last_epic_status_check: Instant::now(),
+            snowflakes: new_snowflakes(),
             bg_tex: None,
             logo_tex: None,
             bg_bytes: None,
             logo_bytes: None,
+            has_burbank_font,
         };
 
         // Carga inicial (assets + estado de cuenta/instalación) en segundo plano.
@@ -344,6 +445,13 @@ impl LauncherApp {
                 let _ = tx_up.send(AppMsg::LauncherUpdateCheck { res, manual: false });
             });
         }
+
+        // Estado de los servicios de Epic en segundo plano.
+        let tx_epic = app.tx.clone();
+        std::thread::spawn(move || {
+            let online = updater::epic_services_online().unwrap_or(false);
+            let _ = tx_epic.send(AppMsg::EpicStatus(online));
+        });
 
         app
     }
@@ -479,6 +587,11 @@ impl LauncherApp {
                 AppMsg::LauncherUpdateStatus(s) => {
                     self.launcher_update_status = Some(s);
                 }
+                AppMsg::EpicStatus(online) => {
+                    self.epic_online = Some(online);
+                    self.last_epic_status_check = Instant::now();
+                    ctx.request_repaint();
+                }
                 AppMsg::LauncherUpdateDone(res) => {
                     self.launcher_update_busy = false;
                     self.launcher_update_status = None;
@@ -525,6 +638,15 @@ impl LauncherApp {
             if legendary::update_available() {
                 let _ = tx.send(AppMsg::UpdateAvailable);
             }
+        });
+    }
+
+    fn check_epic_status_async(&mut self) {
+        self.last_epic_status_check = Instant::now();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let online = updater::epic_services_online().unwrap_or(false);
+            let _ = tx.send(AppMsg::EpicStatus(online));
         });
     }
 
@@ -605,11 +727,15 @@ impl LauncherApp {
         self.pct = 0.0;
         self.eta.clear();
         self.detail.clear();
+        let high_quality = self.install_high_quality;
+        let dlc_lego = self.install_dlc_lego;
+        let dlc_og = self.install_dlc_og;
+        let all_dlcs = self.install_all_dlcs;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let opn = op.clone();
             let txp = tx.clone();
-            let on = move |pr: &legendary::Progress| {
+            let mut on = move |pr: &legendary::Progress| {
                 let _ = txp.send(AppMsg::Progress(ProgressInfo {
                     op: opn.clone(),
                     pct: pr.pct,
@@ -620,11 +746,37 @@ impl LauncherApp {
                 }));
             };
             let res = match op.as_str() {
-                "install" => {
-                    legendary::run_dl("install", &legendary::install_args(&cfg.install_dir), &cfg, on)
-                }
-                "update" => legendary::run_dl("update", &[], &cfg, on),
-                "repair" => legendary::run_dl("repair", &[], &cfg, on),
+                "install" => (|| -> Result<(), String> {
+                    legendary::run_dl(
+                        "install",
+                        &legendary::install_args(&cfg.install_dir, high_quality, all_dlcs),
+                        &cfg,
+                        &mut on,
+                    )?;
+                    if !all_dlcs {
+                        if dlc_lego {
+                            legendary::run_dl_app(
+                                "install",
+                                legendary::DLC_LEGO,
+                                &legendary::dlc_args(&cfg.install_dir),
+                                &cfg,
+                                &mut on,
+                            )?;
+                        }
+                        if dlc_og {
+                            legendary::run_dl_app(
+                                "install",
+                                legendary::DLC_OG,
+                                &legendary::dlc_args(&cfg.install_dir),
+                                &cfg,
+                                &mut on,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })(),
+                "update" => legendary::run_dl("update", &[], &cfg, &mut on),
+                "repair" => legendary::run_dl("repair", &[], &cfg, &mut on),
                 _ => Err("Operación desconocida.".into()),
             };
             let _ = tx.send(AppMsg::OpFinished { op, result: res });
@@ -747,6 +899,115 @@ fn load_asset_bytes(names: &[&str]) -> Option<Vec<u8>> {
     None
 }
 
+/// Familia personalizada usada únicamente por el título "FORTNITE".
+const BURBANK_FAMILY: &str = "BurbankBigCondensed";
+const BURBANK_KEY: &str = "BurbankBigCondensed";
+
+/// Familia en negrita para el resto del texto del launcher.
+const BOLD_KEY: &str = "LauncherBold";
+
+/// Busca la fuente Burbank Big Condensed junto al ejecutable (instalación) y,
+/// durante el desarrollo, también en `assets/fonts` del repositorio.
+fn load_burbank_font_bytes() -> Option<Vec<u8>> {
+    let names = [
+        "BurbankBigCondensed-Bold.ttf",
+        "BurbankBigCondensed-Bold.otf",
+        "Burbank-Big-Condensed-Bold.ttf",
+        "Burbank-Big-Condensed-Bold.otf",
+        "BurbankBigCondensed.ttf",
+        "BurbankBigCondensed.otf",
+        "burbank.ttf",
+        "burbank.otf",
+    ];
+
+    let mut dirs = vec![legendary::exe_dir().join("assets").join("fonts")];
+    let dev_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("fonts");
+    if !dirs.contains(&dev_dir) {
+        dirs.push(dev_dir);
+    }
+
+    for dir in dirs {
+        for name in names {
+            if let Ok(bytes) = std::fs::read(dir.join(name)) {
+                return Some(bytes);
+            }
+        }
+        // Acepta cualquier .ttf/.otf con "burbank" en el nombre.
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut found: Vec<_> = entries
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().to_lowercase();
+                    n.contains("burbank") && (n.ends_with(".ttf") || n.ends_with(".otf"))
+                })
+                .collect();
+            found.sort_by_key(|e| e.file_name());
+            for entry in found {
+                if let Ok(bytes) = std::fs::read(entry.path()) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Registra la fuente en egui. Devuelve `true` si se encontró el archivo.
+/// Busca una fuente negrita del sistema (Segoe UI Bold en Windows 10/11).
+fn load_bold_font_bytes() -> Option<Vec<u8>> {
+    let candidates = [
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+        "C:\\Windows\\Fonts\\calibrib.ttf",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Registra la negrita para todo el texto y Burbank para el titulo.
+/// Devuelve true si se encontro la fuente Burbank.
+fn install_fonts(ctx: &egui::Context) -> bool {
+    let mut fonts = egui::FontDefinitions::default();
+
+    if let Some(bytes) = load_bold_font_bytes() {
+        fonts.font_data.insert(
+            BOLD_KEY.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        // La negrita va primero en las familias por defecto: todo el texto la
+        // usa salvo el titulo, que pide Burbank explicitamente.
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            let entries = fonts.families.entry(family).or_default();
+            entries.retain(|k| k != BOLD_KEY);
+            entries.insert(0, BOLD_KEY.to_owned());
+        }
+    }
+
+    let has_burbank = if let Some(bytes) = load_burbank_font_bytes() {
+        fonts.font_data.insert(
+            BURBANK_KEY.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Name(BURBANK_FAMILY.into()))
+            .or_default()
+            .push(BURBANK_KEY.to_owned());
+        true
+    } else {
+        false
+    };
+
+    ctx.set_fonts(fonts);
+    has_burbank
+}
+
 fn load_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let size = [img.width() as usize, img.height() as usize];
@@ -855,6 +1116,32 @@ impl eframe::App for LauncherApp {
             self.check_launcher_update_async();
         }
 
+        // Estado de los servicios de Epic cada 3 minutos.
+        if self.last_epic_status_check.elapsed() >= Duration::from_secs(3 * 60) {
+            self.check_epic_status_async();
+        }
+
+        // Nieve: solo dentro de la ventana navideǭa y si el usuario la activǭ.
+        let snow_on = self.settings.snow && snow_season_active();
+        if snow_on {
+            ctx.request_repaint();
+            let dt = ctx.input(|i| i.stable_dt.min(0.1));
+            let t = ctx.input(|i| i.time);
+            for f in &mut self.snowflakes {
+                f.y += f.speed * dt;
+                f.x += 0.012 * (t as f32 + f.phase).sin() * dt;
+                if f.y > 1.05 {
+                    f.y = -0.05;
+                    f.x = (f.x + 0.618) % 1.0;
+                }
+                if f.x < 0.0 {
+                    f.x += 1.0;
+                } else if f.x > 1.0 {
+                    f.x -= 1.0;
+                }
+            }
+        }
+
         // Fondo
         let panel_frame = egui::Frame::new().fill(egui::Color32::from_rgb(10, 9, 28));
         egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
@@ -866,6 +1153,10 @@ impl eframe::App for LauncherApp {
             let content = rect.shrink2(egui::vec2(margin, 28.0));
             let mut ui2 = ui.new_child(egui::UiBuilder::new().max_rect(content));
             self.ui_main(&mut ui2, content);
+            if snow_on {
+                let t = ctx.input(|i| i.time);
+                self.paint_snow(ui, t);
+            }
         });
 
         // Ventanas modales (nativas)
@@ -995,24 +1286,64 @@ impl LauncherApp {
         let footer_rect = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - footer_h), rect.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("FN LAUNCHER - LANZADOR EXCLUSIVO FORTNITE").size(11.0).color(egui::Color32::from_rgb(124, 122, 163)));
+                ui.label(egui::RichText::new("FN LAUNCHER - LANZADOR EXCLUSIVO FORTNITE").size(12.0).color(egui::Color32::from_rgb(170, 168, 205)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("SERVICIOS DE EPIC CONECTADOS").size(11.0).color(egui::Color32::from_rgb(124, 122, 163)));
+                    let (label, color) = match self.epic_online {
+                        Some(true) => (
+                            "SERVICIOS DE EPIC CONECTADOS",
+                            egui::Color32::from_rgb(72, 226, 140),
+                        ),
+                        Some(false) => (
+                            "SERVICIOS DE EPIC DESCONECTADOS",
+                            egui::Color32::from_rgb(255, 96, 112),
+                        ),
+                        None => (
+                            "COMPROBANDO SERVICIOS DE EPIC",
+                            egui::Color32::from_rgb(255, 205, 110),
+                        ),
+                    };
+                    let response = ui.label(
+                        egui::RichText::new(label).size(12.0).strong().color(color),
+                    );
+                    response.on_hover_text("Estado según status.epicgames.com");
+                    ui.add_space(6.0);
+                    let (dot_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(9.0, 9.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().circle_filled(dot_rect.center(), 4.0, color);
                 });
             });
         });
 
-        // Hero (abajo-izquierda) anclado sobre el footer, layout normal (arriba -> abajo)
-        let anchor_pos = egui::pos2(rect.min.x + 16.0, rect.max.y - footer_h - 18.0);
-        egui::Area::new(egui::Id::new("hero_area"))
-            .fixed_pos(anchor_pos)
-            .pivot(egui::Align2::LEFT_BOTTOM)
-            .order(egui::Order::Middle)
-            .show(ui.ctx(), |ui| {
-                ui.set_max_width(720.0);
-                ui.spacing_mut().item_spacing.y = 8.0;
-                self.ui_hero(ui);
-            });
+        // Hero (abajo-izquierda) con rect fijo: la posición no depende de la
+        // altura del frame anterior, así los botones no "saltan" al arrancar.
+        let hero_bottom = rect.max.y - footer_h - 18.0;
+        let hero_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.min.x + 16.0, hero_bottom - 300.0),
+            egui::pos2(rect.min.x + 736.0, hero_bottom),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(hero_rect), |ui| {
+            ui.set_max_width(720.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            self.ui_hero(ui);
+        });
+    }
+
+    /// Título del hero: usa Burbank cuando está disponible y mantiene el estilo
+    /// anterior como fallback si el archivo de fuente no se encuentra.
+    fn fortnite_title(&self, size: f32) -> egui::RichText {
+        if self.has_burbank_font {
+            egui::RichText::new("FORTNITE")
+                .font(egui::FontId::new(size, egui::FontFamily::Name(BURBANK_FAMILY.into())))
+                .color(egui::Color32::WHITE)
+        } else {
+            egui::RichText::new("FORTNITE")
+                .size(size)
+                .strong()
+                .italics()
+                .color(egui::Color32::WHITE)
+        }
     }
 
     fn ui_hero(&mut self, ui: &mut egui::Ui) {
@@ -1022,7 +1353,7 @@ impl LauncherApp {
         if self.screen == Screen::Loading {
             ui.label(egui::RichText::new("CARGANDO…").color(cyan).size(13.0).strong());
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("FORTNITE").size(96.0).strong().italics().color(egui::Color32::WHITE));
+            ui.label(self.fortnite_title(96.0));
             ui.add_space(4.0);
             ui.label(egui::RichText::new("Preparando el launcher.").size(15.0).color(muted));
             return;
@@ -1067,13 +1398,7 @@ impl LauncherApp {
             let draw = size * scale;
             ui.add(egui::Image::new(tex).fit_to_exact_size(draw));
         } else {
-            ui.label(
-                egui::RichText::new("FORTNITE")
-                    .size(96.0)
-                    .strong()
-                    .italics()
-                    .color(egui::Color32::WHITE),
-            );
+            ui.label(self.fortnite_title(96.0));
         }
 
         ui.add_space(2.0);
@@ -1192,6 +1517,19 @@ impl LauncherApp {
         });
     }
 
+    fn paint_snow(&self, ui: &egui::Ui, t: f64) {
+        let rect = ui.max_rect();
+        for f in &self.snowflakes {
+            let x = rect.min.x + (f.x + 0.015 * (t as f32 + f.phase).sin()) * rect.width();
+            let y = rect.min.y + f.y * rect.height();
+            ui.painter().circle_filled(
+                egui::pos2(x, y),
+                f.radius,
+                egui::Color32::from_white_alpha(f.alpha),
+            );
+        }
+    }
+
     fn ui_install_wizard(&mut self, ctx: &egui::Context) {
         if self.view != View::InstallWizard {
             return;
@@ -1218,6 +1556,30 @@ impl LauncherApp {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("IDIOMA").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
                 lang_combo(ui, "lang_wiz", &mut self.settings_draft.language);
+
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("CALIDAD").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.install_high_quality, false, "Baja calidad");
+                    ui.radio_value(&mut self.install_high_quality, true, "Alta calidad");
+                });
+
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("DLC").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
+                ui.checkbox(&mut self.install_all_dlcs, "Instalar todos los DLC");
+                ui.horizontal(|ui| {
+                    ui.add_enabled(
+                        !self.install_all_dlcs,
+                        egui::Checkbox::new(&mut self.install_dlc_lego, "LEGO Fortnite"),
+                    );
+                    ui.add_enabled(
+                        !self.install_all_dlcs,
+                        egui::Checkbox::new(&mut self.install_dlc_og, "Fortnite OG"),
+                    );
+                });
+                if self.install_all_dlcs {
+                    ui.label(egui::RichText::new("Se instalarán todos los DLC disponibles.").size(12.0).color(egui::Color32::from_rgb(155, 154, 192)));
+                }
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
@@ -1318,21 +1680,16 @@ impl LauncherApp {
                 ui.label(egui::RichText::new("Ajustes de descarga y lanzamiento de Fortnite.").color(egui::Color32::from_rgb(155, 154, 192)));
                 ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("IDIOMA").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
-                        lang_combo(ui, "lang_set", &mut self.settings_draft.language);
-                    });
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("HILOS DE DESCARGA (0 = AUTO)").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
-                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_workers).range(0..=64));
-                    });
-                });
+                ui.label(egui::RichText::new("IDIOMA").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
+                lang_combo(ui, "lang_set", &mut self.settings_draft.language);
 
                 ui.add_space(6.0);
-                ui.checkbox(&mut self.settings_draft.no_https, "Descargar sin HTTPS");
                 ui.checkbox(&mut self.settings_draft.skip_version_check, "Omitir comprobación de versión al jugar");
                 ui.checkbox(&mut self.settings_draft.auto_update, "Comprobar actualizaciones del launcher automáticamente");
+
+                if snow_season_active() {
+                    ui.checkbox(&mut self.settings_draft.snow, "Nieve");
+                }
 
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("ARGUMENTOS DE LANZAMIENTO").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
@@ -1421,8 +1778,8 @@ fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Respons
     let btn = egui::Button::new(
         egui::RichText::new(text).color(egui::Color32::WHITE).size(20.0).strong(),
     )
-    .fill(egui::Color32::from_rgb(99, 92, 235))
-    .stroke(egui::Stroke::new(1.0f32, egui::Color32::from_rgba_unmultiplied(190, 180, 255, 140)))
+    .fill(ICON_BG)
+    .stroke(egui::Stroke::new(1.0f32, egui::Color32::from_rgba_unmultiplied(255, 220, 255, 140)))
     .corner_radius(egui::CornerRadius::same(12))
     .min_size(egui::vec2(220.0, 54.0));
     ui.add_enabled(enabled, btn)
@@ -1430,8 +1787,8 @@ fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Respons
 
 fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE).size(14.0))
-        .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20))
-        .stroke(egui::Stroke::new(1.0f32, egui::Color32::from_rgba_unmultiplied(165, 155, 255, 70)))
+        .fill(egui::Color32::from_rgba_unmultiplied(208, 111, 204, 70))
+        .stroke(egui::Stroke::new(1.0f32, egui::Color32::from_rgba_unmultiplied(255, 220, 255, 70)))
         .corner_radius(egui::CornerRadius::same(10))
         .min_size(egui::vec2(0.0, 36.0));
     ui.add(btn)
@@ -1469,4 +1826,27 @@ fn lang_combo(ui: &mut egui::Ui, id: &str, value: &mut String) {
             ui.selectable_value(value, "pt-BR".into(), "Português (Brasil)");
             ui.selectable_value(value, "ja".into(), "日本語");
         });
+}
+
+#[cfg(test)]
+mod snow_tests {
+    use super::*;
+
+    #[test]
+    fn temporada_nieve() {
+        assert!(!snow_season_active_at(12, 18, 23 * 60 + 59));
+        assert!(!snow_season_active_at(12, 19, 18 * 60 + 14));
+        assert!(snow_season_active_at(12, 19, 18 * 60 + 15));
+        assert!(snow_season_active_at(12, 20, 12 * 60));
+        assert!(snow_season_active_at(1, 5, 12 * 60));
+        assert!(snow_season_active_at(1, 6, 19 * 60 + 59));
+        assert!(!snow_season_active_at(1, 6, 20 * 60));
+        assert!(!snow_season_active_at(11, 19, 18 * 60 + 15));
+    }
+
+    #[test]
+    fn fecha_desde_epoch() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    }
 }
