@@ -78,15 +78,7 @@ pub fn check_latest() -> Result<Option<LauncherUpdate>, String> {
     };
 
     let hash_raw = http_text(&hash_asset.browser_download_url)?;
-    let hash = hash_raw
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("El hash SHA256 publicado no es válido.".into());
-    }
+    let hash = normalize_hash(&hash_raw)?;
 
     log_line(&format!(
         "Release {version} disponible (instalada {CURRENT_VERSION})"
@@ -141,10 +133,36 @@ pub fn install(update: &LauncherUpdate) -> Result<(), String> {
     Ok(())
 }
 
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Acepta el hash en hexadecimal o como códigos decimales separados por
+/// espacios (formato que PowerShell produce al imprimir un byte[]).
+fn normalize_hash(raw: &str) -> Result<String, String> {
+    let t = raw.trim().trim_start_matches('\u{feff}').trim();
+    if is_sha256_hex(t) {
+        return Ok(t.to_ascii_lowercase());
+    }
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    if parts.len() == 64 {
+        let decoded = parts
+            .iter()
+            .map(|p| p.parse::<u8>().map(char::from))
+            .collect::<Result<String, _>>()
+            .map_err(|_| "El hash SHA256 publicado no es válido.".to_string())?;
+        if is_sha256_hex(&decoded) {
+            return Ok(decoded.to_ascii_lowercase());
+        }
+    }
+    Err("El hash SHA256 publicado no es válido.".into())
+}
 fn http_text(url: &str) -> Result<String, String> {
     let u = ps_str(url);
+    // Los assets pueden devolverse como byte[]: convertirlos a texto evita
+    // que PowerShell imprima "98 52 52..." en vez del hash hexadecimal.
     let script = format!(
-        "$r = Invoke-WebRequest -Uri {u} -UseBasicParsing -TimeoutSec 30 -Headers @{{'User-Agent'='FN-Launcher/{v}';'Accept'='application/vnd.github+json';'Cache-Control'='no-cache'}}; $r.Content",
+        "$r = Invoke-WebRequest -Uri {u} -UseBasicParsing -TimeoutSec 30 -Headers @{{'User-Agent'='FN-Launcher/{v}';'Accept'='application/vnd.github+json';'Cache-Control'='no-cache'}}; $c = $r.Content; if ($c -is [byte[]]) {{ [Text.Encoding]::UTF8.GetString($c) }} else {{ [string]$c }}",
         v = CURRENT_VERSION
     );
     let body = powershell(&script)?;
@@ -235,6 +253,19 @@ mod tests {
     fn normaliza_tags() {
         assert_eq!(normalize_version("v1.2.3-beta.1"), "1.2.3");
         assert_eq!(normalize_version("V10.0"), "10.0");
+    }
+
+    #[test]
+    fn normaliza_hash() {
+        let hex = "b445dbd08dd56ed7e1e03a7ad7799f58432962df83e0c5b560b317e8fb3ed993";
+        let decimal = hex
+            .as_bytes()
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(super::normalize_hash(hex).unwrap(), hex);
+        assert_eq!(super::normalize_hash(&decimal).unwrap(), hex);
     }
 
     #[test]

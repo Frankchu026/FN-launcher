@@ -54,7 +54,7 @@ jobs:
           $setup = 'dist/FN-Launcher-Setup.exe'
           if (-not (Test-Path -LiteralPath $setup)) { throw "No existe $setup" }
           $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
-          $h | Set-Content -Path 'dist/FN-Launcher-Setup.exe.sha256' -Encoding ascii -NoNewline
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist/FN-Launcher-Setup.exe.sha256'), $h)
           Write-Host "SHA256: $h"
 
       - name: Adjuntar archivos a la release
