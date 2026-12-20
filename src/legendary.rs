@@ -10,13 +10,66 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const APP: &str = "Fortnite";
 
-static CHILD: Mutex<Option<Child>> = Mutex::new(None);
+/// Proceso activo junto al id de la operación que lo creó. El id evita que un
+/// worker antiguo (tras pausa/cancelación) cierre o espere al proceso nuevo.
+static CHILD: Mutex<Option<(u64, Child)>> = Mutex::new(None);
 static PAUSED: AtomicBool = AtomicBool::new(false);
+static OP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STOPPING: Mutex<bool> = Mutex::new(false);
+static STOP_DONE: Condvar = Condvar::new();
+
+/// El launcher es GUI: jamás llama a AllocConsole (eso creaba una ventana de
+/// consola). Un PowerShell oculto se acopla a la consola de Legendary y le
+/// Envía CTRL-BREAK para que guarde los chunks antes de salir.
+#[cfg(windows)]
+const CTRL_CS: &str = r#"
+using System;
+using System.Runtime.InteropServices;
+public static class FnCtrl {
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool FreeConsole();
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool AttachConsole(uint pid);
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GenerateConsoleCtrlEvent(uint evt, uint group);
+    public static void Send(uint pid) {
+        FreeConsole();
+        if (AttachConsole(pid)) GenerateConsoleCtrlEvent(1, 0);
+        FreeConsole();
+    }
+}
+"#;
+
+#[cfg(windows)]
+fn send_ctrl_break(pid: u32) -> bool {
+    let cs = std::env::temp_dir().join("fnlauncher-ctrl.cs");
+    if fs::write(&cs, CTRL_CS).is_err() {
+        return false;
+    }
+    let script = format!("Add-Type -Path '{}'; [FnCtrl]::Send({});", cs.display(), pid);
+    let mut c = Command::new("powershell.exe");
+    c.arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-WindowStyle")
+        .arg("Hidden")
+        .arg("-Command")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c.spawn().is_ok()
+}
+
+#[cfg(not(windows))]
+fn send_ctrl_break(_pid: u32) -> bool {
+    false
+}
 
 #[derive(Default, Clone)]
 pub struct Progress {
@@ -115,7 +168,9 @@ fn cmd() -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: permite avisar solo a
+        // este grupo con CTRL_BREAK en vez de matar el árbol a la fuerza.
+        c.creation_flags(0x0800_0000 | 0x0000_0200);
     }
     c
 }
@@ -250,9 +305,14 @@ pub fn run_dl(sub: &str, extra: &[String], cfg: &Config, on: impl FnMut(&Progres
 }
 
 pub fn run_dl_app(sub: &str, app: &str, extra: &[String], _cfg: &Config, mut on: impl FnMut(&Progress)) -> Result<(), String> {
-    PAUSED.store(false, Ordering::SeqCst);
+    let id = OP_ID.fetch_add(1, Ordering::SeqCst) + 1;
     let mut retried = false;
     loop {
+        // start_op ya dejó PAUSED=false. Si se pausó/canceló durante un reintento,
+        // no lanzar otro proceso (dejaría legendary corriendo en segundo plano).
+        if PAUSED.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
         let mut args: Vec<String> = vec![sub.into(), app.into(), "-y".into(), "--skip-sdl".into()];
         args.extend(extra.iter().cloned());
         if retried {
@@ -268,7 +328,7 @@ pub fn run_dl_app(sub: &str, app: &str, extra: &[String], _cfg: &Config, mut on:
             .spawn()
             .map_err(spawn_err)?;
         let stderr = child.stderr.take().ok_or("Sin salida de Legendary")?;
-        *CHILD.lock().unwrap() = Some(child);
+        *CHILD.lock().unwrap() = Some((id, child));
 
         let mut log = log_file(sub);
         let mut p = Progress::default();
@@ -289,7 +349,11 @@ pub fn run_dl_app(sub: &str, app: &str, extra: &[String], _cfg: &Config, mut on:
             }
         }
 
-        match CHILD.lock().unwrap().take() {
+        let mine = match CHILD.lock().unwrap().take() {
+            Some((child_id, c)) if child_id == id => Some(c),
+            _ => None,
+        };
+        match mine {
             None => return Err("cancelled".into()),
             Some(mut c) => {
                 if matches!(c.wait(), Ok(s) if s.success()) { return Ok(()); }
@@ -419,17 +483,73 @@ pub fn uninstall() -> Result<(), String> {
     if out.status.success() { Ok(()) } else { Err("No se pudo desinstalar.".into()) }
 }
 
-/// Pausar (pause = true) o cancelar la descarga en curso. Legendary retoma donde se quedó.
-pub fn stop(pause: bool) {
-    PAUSED.store(pause, Ordering::SeqCst);
-    if let Some(mut c) = CHILD.lock().unwrap().take() {
-        let _ = c.kill();
-        let _ = c.wait();
+/// Mata el proceso y todo su árbol. Legendary es un ejecutable de Python y
+/// lanza workers "--multiprocessing-fork"; Child::kill() solo mata el padre
+/// y deja los hijos descargando en segundo plano.
+fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut t = Command::new("taskkill");
+        t.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        t.creation_flags(0x0800_0000); // CREATE_NO_WINDOW (launcher es GUI)
+        let _ = t.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
     }
 }
 
-pub fn was_paused() -> bool {
-    PAUSED.swap(false, Ordering::SeqCst)
+/// Pausar (pause = true) o cancelar la descarga en curso. No bloquea la UI:
+/// la espera a que Legendary guarde el estado se hace en segundo plano.
+pub fn stop(pause: bool) {
+    PAUSED.store(pause, Ordering::SeqCst);
+    let mut stopping = STOPPING.lock().unwrap();
+    if *stopping {
+        return; // ya se está deteniendo el proceso anterior
+    }
+    *stopping = true;
+    drop(stopping);
+
+    std::thread::spawn(move || {
+        if let Some((_id, mut c)) = CHILD.lock().unwrap().take() {
+            let pid = c.id();
+            let graceful = send_ctrl_break(pid);
+            // CTRL_BREAK hace que Legendary guarde los chunks ya descargados;
+            // un kill directo los pierde y la siguiente ejecución empieza de cero.
+            let mut exited = false;
+            if graceful {
+                for _ in 0..80 {
+                    if c.try_wait().ok().flatten().is_some() {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            if !exited {
+                kill_tree(pid);
+                let _ = c.kill();
+            }
+            let _ = c.wait();
+        }
+        let mut stopping = STOPPING.lock().unwrap();
+        *stopping = false;
+        STOP_DONE.notify_all();
+    });
+}
+
+/// Espera (en el hilo de la operación, nunca en la UI) a que acabe una
+/// detención en curso antes de lanzar otra, para no solapar dos Legendary.
+pub fn wait_stop() {
+    let mut stopping = STOPPING.lock().unwrap();
+    while *stopping {
+        stopping = STOP_DONE.wait(stopping).unwrap();
+    }
 }
 
 pub fn launch(cfg: &Config) -> Result<Child, String> {

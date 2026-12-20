@@ -4,6 +4,11 @@ use std::path::PathBuf;
 
 const LEGACY_DEFAULT: &str = "C:\\Games\\FN";
 
+/// Morado original de la barra de descarga (se usa si el config no tiene el campo).
+pub fn default_progress_color() -> [u8; 3] {
+    [110, 100, 255]
+}
+
 /// Documentos\FN del usuario actual.
 pub fn default_install_dir() -> String {
     let docs = dirs::document_dir()
@@ -22,6 +27,9 @@ pub struct Config {
     pub auto_update: bool,
     /// Animación de nieve (solo disponible en temporada navideña).
     pub snow: bool,
+    /// Color RGB de la barra de progreso de descargas.
+    #[serde(default = "default_progress_color")]
+    pub progress_color: [u8; 3],
 }
 
 impl Default for Config {
@@ -33,6 +41,7 @@ impl Default for Config {
             launch_args: String::new(),
             auto_update: true,
             snow: false,
+            progress_color: default_progress_color(),
         }
     }
 }
@@ -89,5 +98,13 @@ mod tests {
         let p = default_install_dir();
         assert!(!p.is_empty());
         assert!(p.ends_with("FN"), "{p}");
+    }
+
+    #[test]
+    fn color_de_la_barra_por_defecto_es_morado() {
+        assert_eq!(Config::default().progress_color, [110, 100, 255]);
+        // Un config.json antiguo, sin el campo, debe seguir usando el morado.
+        let c: Config = serde_json::from_str(r#"{"language":"es"}"#).unwrap();
+        assert_eq!(c.progress_color, [110, 100, 255]);
     }
 }

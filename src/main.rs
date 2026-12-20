@@ -180,7 +180,22 @@ fn extract_auth_code(input: &str) -> Option<String> {
     None
 }
 
+/// Ruta del archivo temporal por el que el hijo --login entrega el código.
+/// Nunca usamos stdout: evita que aparezca una consola con el token.
+fn login_out_path() -> Option<std::path::PathBuf> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == "--login-out")
+        .and_then(|i| args.get(i + 1))
+        .map(std::path::PathBuf::from)
+}
+
+fn write_login_result(path: &std::path::Path, line: &str) {
+    let _ = std::fs::write(path, line);
+}
+
 fn run_login_mode() {
+    let out_path = login_out_path();
     use tao::{
         dpi::LogicalSize,
         event::{Event, WindowEvent},
@@ -204,7 +219,9 @@ fn run_login_mode() {
     {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("LOGIN_ERR:No se pudo crear la ventana de login: {e}");
+            if let Some(p) = &out_path {
+                write_login_result(p, &format!("ERR:No se pudo crear la ventana de login: {e}"));
+            }
             std::process::exit(2);
         }
     };
@@ -219,8 +236,36 @@ fn run_login_mode() {
     let _ = std::fs::create_dir_all(&data_dir);
     let mut web_ctx = wry::WebContext::new(Some(data_dir.clone()));
 
+    // Copia del HWND para poder ocultar la ventana desde el handler de
+    // navegación sin mover el Window (wry necesita tomarlo prestado).
+    #[cfg(windows)]
+    let hwnd = {
+        use tao::rwh_06::{HasWindowHandle, RawWindowHandle};
+        match window.window_handle() {
+            Ok(h) => match h.as_raw() {
+                RawWindowHandle::Win32(w) => w.hwnd.get() as *mut std::ffi::c_void,
+                _ => std::ptr::null_mut(),
+            },
+            Err(_) => std::ptr::null_mut(),
+        }
+    };
     let _webview = match WebViewBuilder::with_web_context(&mut web_ctx)
         .with_url(LOGIN_URL)
+        // Ocultar ANTES de navegar al redirect: Epic muestra ahí el token en
+        // texto plano y no debe llegar a pintarse ni un frame.
+        .with_navigation_handler(move |url| {
+            if url.contains("/id/api/redirect") {
+                #[cfg(windows)]
+                unsafe {
+                    #[link(name = "user32")]
+                    extern "system" {
+                        fn ShowWindow(h: *mut std::ffi::c_void, cmd: i32) -> i32;
+                    }
+                    ShowWindow(hwnd, 0); // SW_HIDE
+                }
+            }
+            true
+        })
         .with_initialization_script(LOGIN_JS)
         .with_ipc_handler(move |req| {
             let body = req.body().to_string();
@@ -230,7 +275,9 @@ fn run_login_mode() {
     {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("LOGIN_ERR:No se pudo iniciar WebView2 para el login: {e}");
+            if let Some(p) = &out_path {
+                write_login_result(p, &format!("ERR:No se pudo iniciar WebView2 para el login: {e}"));
+            }
             std::process::exit(2);
         }
     };
@@ -242,13 +289,18 @@ fn run_login_mode() {
                 // Extraer SOLO el código (una línea) para que el proceso padre lo lea fiable.
                 match extract_auth_code(&body) {
                     Some(code) => {
-                        use std::io::Write;
-                        println!("CODE:{code}");
-                        let _ = std::io::stdout().flush();
+                        // La página de redirect de Epic muestra el código en
+                        // texto plano: ocultar la ventana antes de que se pinte.
+                        window.set_visible(false);
+                        if let Some(p) = &out_path {
+                            write_login_result(p, &format!("CODE:{code}"));
+                        }
                         *cf = ControlFlow::Exit;
                     }
                     None => {
-                        eprintln!("LOGIN_ERR:No se pudo leer el código de autorización de Epic.");
+                        if let Some(p) = &out_path {
+                            write_login_result(p, "ERR:No se pudo leer el código de autorización de Epic.");
+                        }
                         *cf = ControlFlow::Exit;
                     }
                 }
@@ -258,8 +310,9 @@ fn run_login_mode() {
                 ..
             } => {
                 // Usuario cerró la ventana sin completar el login.
-                println!("CANCELLED");
-                let _ = std::io::Write::flush(&mut std::io::stdout());
+                if let Some(p) = &out_path {
+                    write_login_result(p, "CANCELLED");
+                }
                 *cf = ControlFlow::Exit;
             }
             _ => {}
@@ -273,6 +326,7 @@ fn run_login_mode() {
 
 #[derive(Clone, Debug)]
 struct ProgressInfo {
+    op_id: u64,
     op: String,
     pct: f32,
     eta: String,
@@ -294,12 +348,11 @@ enum AppMsg {
     },
     UpdateAvailable,
     Progress(ProgressInfo),
-    Paused(String),
     Error(String),
     Playing(bool),
     LoginFinished(Result<(), String>),
     FolderPicked(String),
-    OpFinished { op: String, result: Result<(), String> },
+    OpFinished { op_id: u64, result: Result<(), String> },
     LauncherUpdateCheck { res: Result<Option<updater::LauncherUpdate>, String>, manual: bool },
     LauncherUpdateStatus(String),
     LauncherUpdateDone(Result<(), String>),
@@ -335,7 +388,9 @@ struct LauncherApp {
     update_available: bool,
     playing: bool,
     busy_op: Option<String>,
+    op_id: u64,
     paused: bool,
+    resume_offset: f32,
     last_op: String,
 
     // Preferencias del asistente de instalación
@@ -399,7 +454,9 @@ impl LauncherApp {
             update_available: false,
             playing: false,
             busy_op: None,
+            op_id: 0,
             paused: false,
+            resume_offset: 0.0,
             last_op: "install".into(),
             install_high_quality: false,
             install_dlc_lego: false,
@@ -480,8 +537,10 @@ impl LauncherApp {
                     self.settings = settings;
                     self.settings_draft = self.settings.clone();
                     self.update_available = false;
-                    self.busy_op = None;
-                    self.paused = false;
+                    // No limpiar busy_op/paused aquí: un State atrasado (p. ej. pedido por
+                    // una operación ya cancelada) hacía reaparecer «Instalar Fortnite»
+                    // mientras la descarga nueva estaba en marcha. El estado de la
+                    // operación lo gestionan start_op / OpFinished / pause_op / cancel_op.
                     self.screen = Screen::Ready;
                     ctx.request_repaint();
                     if self.installed {
@@ -492,11 +551,21 @@ impl LauncherApp {
                     self.update_available = true;
                 }
                 AppMsg::Progress(p) => {
+                    // Ignorar progreso atrasado si ya se pausó/canceló (puede quedar en cola)
+                    // o si pertenece a una operación anterior.
+                    if self.busy_op.is_none() || self.paused || p.op_id != self.op_id {
+                        continue;
+                    }
                     self.screen = Screen::Ready;
                     self.last_op = p.op.clone();
-                    self.busy_op = Some(p.op);
-                    self.paused = false;
-                    self.pct = p.pct;
+                    self.busy_op = Some(p.op.clone());
+                    // Legendary informa solo del porcentaje de la tanda actual;
+                    // al reanudar se suma lo descargado antes de la pausa.
+                    self.pct = if self.resume_offset > 0.0 {
+                        self.resume_offset + p.pct * (100.0 - self.resume_offset) / 100.0
+                    } else {
+                        p.pct
+                    };
                     self.eta = p.eta;
                     if p.downloaded > 0.0 {
                         self.detail = format!(
@@ -506,10 +575,6 @@ impl LauncherApp {
                     } else {
                         self.detail.clear();
                     }
-                }
-                AppMsg::Paused(op) => {
-                    self.busy_op = Some(op);
-                    self.paused = true;
                 }
                 AppMsg::Error(e) => {
                     self.connecting_login = false;
@@ -541,19 +606,32 @@ impl LauncherApp {
                 AppMsg::FolderPicked(p) => {
                     self.settings_draft.install_dir = p;
                 }
-                AppMsg::OpFinished { op: _, result } => {
+                AppMsg::OpFinished { op_id, result } => {
+                    // Ignorar resultados de operaciones antiguas (p. ej. tras reanudar/cancelar).
+                    if op_id != self.op_id {
+                        continue;
+                    }
                     match result {
                         Ok(()) => {
+                            self.busy_op = None;
+                            self.paused = false;
+                            self.resume_offset = 0.0;
                             self.refresh_state_async();
                         }
                         Err(e) if e == "cancelled" => {
                             if self.paused {
                                 // ya estamos en estado pausado
                             } else {
+                                self.busy_op = None;
+                                self.paused = false;
+                                self.resume_offset = 0.0;
                                 self.refresh_state_async();
                             }
                         }
                         Err(e) => {
+                            self.busy_op = None;
+                            self.paused = false;
+                            self.resume_offset = 0.0;
                             self.toast(e);
                             self.refresh_state_async();
                         }
@@ -722,6 +800,12 @@ impl LauncherApp {
     }
 
     fn start_op(&mut self, op: &str, dir: Option<String>) {
+        // Reanudar también pasa por aquí: parar cualquier legendary sobrante y dejar
+        // PAUSED=false antes de lanzar el nuevo. Se hace aquí, en el hilo de la UI,
+        // para que un stop atrasado no pueda matar el proceso recién creado.
+        let resuming = self.busy_op.is_some();
+        let offset = if resuming { self.resume_offset } else { 0.0 };
+        legendary::stop(false);
         let mut cfg = self.settings.clone();
         if let Some(d) = dir {
             cfg.install_dir = d;
@@ -729,22 +813,35 @@ impl LauncherApp {
             config::save(&cfg);
         }
         let op = op.to_string();
+        self.op_id = self.op_id.wrapping_add(1);
+        let op_id = self.op_id;
         self.busy_op = Some(op.clone());
         self.last_op = op.clone();
         self.paused = false;
-        self.pct = 0.0;
-        self.eta.clear();
-        self.detail.clear();
+        if !resuming {
+            self.resume_offset = 0.0;
+            self.pct = 0.0;
+            self.eta.clear();
+            self.detail.clear();
+        } else {
+            // Mostrar el porcentaje anterior hasta que llegue el primer dato
+            // de la nueva tanda; ese dato se sumará a resume_offset.
+            self.pct = offset;
+        }
         let high_quality = self.install_high_quality;
         let dlc_lego = self.install_dlc_lego;
         let dlc_og = self.install_dlc_og;
         let all_dlcs = self.install_all_dlcs;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            // Si se pulsó Pausar/Cancelar justo antes, esperar aquí (fuera de la UI)
+            // a que el proceso anterior haya salido del todo.
+            legendary::wait_stop();
             let opn = op.clone();
             let txp = tx.clone();
             let mut on = move |pr: &legendary::Progress| {
                 let _ = txp.send(AppMsg::Progress(ProgressInfo {
+                    op_id,
                     op: opn.clone(),
                     pct: pr.pct,
                     eta: pr.eta.clone(),
@@ -787,21 +884,29 @@ impl LauncherApp {
                 "repair" => legendary::run_dl("repair", &[], &cfg, &mut on),
                 _ => Err("Operación desconocida.".into()),
             };
-            let _ = tx.send(AppMsg::OpFinished { op, result: res });
+            let _ = tx.send(AppMsg::OpFinished { op_id, result: res });
         });
     }
-
     fn pause_op(&mut self) {
-        legendary::stop(true);
-        if let Some(op) = self.busy_op.clone() {
+        if self.busy_op.is_some() {
+            // Marcar pausado antes de matar el proceso: si se hacía al revés,
+            // el OpFinished("cancelled") del worker podía llegar antes y la UI
+            // limpiaba el estado de pausa.
+            self.resume_offset = self.pct;
             self.paused = true;
-            let _ = self.tx.send(AppMsg::Paused(op));
+            // Detener en el hilo de la UI: en un hilo aparte podía ejecutarse
+            // después de Reanudar y matar el proceso nuevo.
+            legendary::stop(true);
         }
     }
 
     fn cancel_op(&mut self) {
         self.paused = false;
         self.busy_op = None;
+        self.resume_offset = 0.0;
+        self.pct = 0.0;
+        self.eta.clear();
+        self.detail.clear();
         legendary::stop(false);
         self.refresh_state_async();
     }
@@ -1041,23 +1146,34 @@ fn load_app_icon() -> Option<egui::IconData> {
 /// solo exista durante el login. Devuelve Ok(()) si se logueó, Err("cancelled") si se cerró.
 fn do_login_flow() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_file = std::env::temp_dir().join(format!(
+        "fnlauncher-login-{}-{nonce}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&out_file);
+
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--login");
+    cmd.arg("--login").arg("--login-out").arg(&out_file);
+    // Sin pipes ni consola: el token viaja solo por el archivo temporal.
     cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW (por seguridad)
     }
 
-    let out = cmd.output().map_err(|e| format!("No se pudo abrir el login: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let status = cmd.status().map_err(|e| format!("No se pudo abrir el login: {e}"))?;
+    let result = std::fs::read_to_string(&out_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_file);
 
-    // Buscar la línea CODE: (el hijo manda solo el código, una línea)
-    for line in stdout.lines() {
+    // Buscar la línea CODE: (el hijo escribe solo el código, una línea)
+    for line in result.lines() {
         if let Some(rest) = line.strip_prefix("CODE:") {
             let raw = rest.trim().to_string();
             let code = extract_auth_code(&raw).unwrap_or(raw);
@@ -1071,20 +1187,20 @@ fn do_login_flow() -> Result<(), String> {
         }
     }
 
-    // Si no hubo CODE, mirar stderr por un error informado por el proceso hijo
-    for line in stderr.lines() {
-        if let Some(rest) = line.strip_prefix("LOGIN_ERR:") {
+    // Si no hubo CODE, mirar el error informado por el proceso hijo.
+    for line in result.lines() {
+        if let Some(rest) = line.strip_prefix("ERR:") {
             return Err(rest.trim().to_string());
         }
     }
 
-    // Último recurso: intentar extraer el código de todo el stdout (por si el formato cambió)
-    if let Some(code) = extract_auth_code(&stdout) {
+    // Último recurso: extraer el código del propio archivo.
+    if let Some(code) = extract_auth_code(&result) {
         return legendary::login(&code);
     }
 
-    if !out.status.success() {
-        let msg = stderr.trim();
+    if !status.success() {
+        let msg = result.trim();
         if msg.is_empty() {
             return Err("El proceso de login falló.".into());
         }
@@ -1299,7 +1415,7 @@ impl LauncherApp {
                     let (label, color) = match self.epic_online {
                         Some(true) => (
                             "SERVICIOS DE EPIC CONECTADOS",
-                            egui::Color32::from_rgb(72, 226, 140),
+                            egui::Color32::from_rgb(0, 226, 100),
                         ),
                         Some(false) => (
                             "SERVICIOS DE EPIC DESCONECTADOS",
@@ -1327,8 +1443,12 @@ impl LauncherApp {
         // Hero (abajo-izquierda) con rect fijo: la posición no depende de la
         // altura del frame anterior, así los botones no "saltan" al arrancar.
         let hero_bottom = rect.max.y - footer_h - 18.0;
+        // La línea de MB/velocidad añade altura al progreso: reservar sitio
+        // suficiente para que los botones nunca caigan sobre el footer.
+        let hero_h = 360.0;
+        let hero_top = (rect.min.y + header_h + 8.0).max(hero_bottom - hero_h);
         let hero_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x + 16.0, hero_bottom - 300.0),
+            egui::pos2(rect.min.x + 16.0, hero_top),
             egui::pos2(rect.min.x + 736.0, hero_bottom),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(hero_rect), |ui| {
@@ -1420,10 +1540,13 @@ impl LauncherApp {
             self.ui_actions(ui);
         }
 
-        ui.add_space(10.0);
-        ui.add(egui::Label::new(
-            egui::RichText::new(&hint).size(14.0).color(egui::Color32::from_rgb(160, 158, 196)),
-        ).wrap());
+        // No mostrar el texto de ayuda mientras hay una operación en curso.
+        if self.busy_op.is_none() && !hint.is_empty() {
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(
+                egui::RichText::new(&hint).size(14.0).color(egui::Color32::from_rgb(160, 158, 196)),
+            ).wrap());
+        }
 
         if let Some(status) = self.launcher_update_status.clone() {
             ui.add_space(6.0);
@@ -1492,7 +1615,8 @@ impl LauncherApp {
         let fill_w = (bar_w * (self.pct / 100.0)).clamp(0.0, bar_w);
         if fill_w > 0.0 {
             let fill = egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, 10.0));
-            ui.painter().rect_filled(fill, 5u8, egui::Color32::from_rgb(110, 100, 255));
+            let c = self.settings.progress_color;
+            ui.painter().rect_filled(fill, 5u8, egui::Color32::from_rgb(c[0], c[1], c[2]));
         }
 
         ui.add_space(6.0);
@@ -1503,9 +1627,9 @@ impl LauncherApp {
                 ui.label(egui::RichText::new(format!("Quedan {}", self.eta)).color(egui::Color32::from_rgb(207, 205, 240)).size(14.0));
             }
         });
-        if !self.detail.is_empty() {
-            ui.label(egui::RichText::new(&self.detail).size(13.0).color(egui::Color32::from_rgb(169, 167, 207)));
-        }
+        // Ocupa su línea aunque esté vacía: así los botones no “bajan”
+        // cuando aparece el texto de MB descargados / velocidad.
+        ui.label(egui::RichText::new(&self.detail).size(13.0).color(egui::Color32::from_rgb(169, 167, 207)));
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -1700,6 +1824,28 @@ impl LauncherApp {
                 }
 
                 ui.add_space(6.0);
+                ui.label(egui::RichText::new("COLOR DE LA BARRA DE DESCARGA").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
+                ui.horizontal(|ui| {
+                    color_wheel(ui, &mut self.settings_draft.progress_color);
+                    ui.vertical(|ui| {
+                        let c = self.settings_draft.progress_color;
+                        ui.label(egui::RichText::new(format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])).size(16.0).strong());
+                        ui.add_space(4.0);
+                        let (h, s, v) = rgb_to_hsv(c);
+                        let mut bright = v;
+                        if ui.add(egui::Slider::new(&mut bright, 0.25..=1.0).text("Brillo")).changed() {
+                            self.settings_draft.progress_color = hsv_to_rgb(h, s, bright);
+                        }
+                        ui.add_space(4.0);
+                        let (preview, _) = ui.allocate_exact_size(egui::vec2(180.0, 12.0), egui::Sense::hover());
+                        ui.painter().rect_filled(preview, 5u8, egui::Color32::from_rgb(c[0], c[1], c[2]));
+                        if ui.button("Restablecer morado").clicked() {
+                            self.settings_draft.progress_color = config::default_progress_color();
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
                 ui.label(egui::RichText::new("ARGUMENTOS DE LANZAMIENTO").size(11.0).color(egui::Color32::from_rgb(79, 216, 255)).strong());
                 ui.add(egui::TextEdit::singleline(&mut self.settings_draft.launch_args).desired_width(460.0).hint_text("-windowed"));
 
@@ -1762,6 +1908,89 @@ impl LauncherApp {
 /* =========================
  *  Small UI widgets
  * ========================= */
+
+/// RGB a HSV: tono en grados, saturación y valor en 0..=1.
+fn rgb_to_hsv(c: [u8; 3]) -> (f32, f32, f32) {
+    let r = c[0] as f32 / 255.0;
+    let g = c[1] as f32 / 255.0;
+    let b = c[2] as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d <= f32::EPSILON {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (h, if max <= 0.0 { 0.0 } else { d / max }, max)
+}
+
+/// HSV a RGB de 8 bits.
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = h.rem_euclid(360.0) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = if h < 1.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 {
+        (0.0, c, x)
+    } else if h < 4.0 {
+        (0.0, x, c)
+    } else if h < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let byte = |n: f32| ((n + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    [byte(r), byte(g), byte(b)]
+}
+
+/// Rueda de color: el ángulo elige el tono y la distancia al centro la saturación.
+fn color_wheel(ui: &mut egui::Ui, color: &mut [u8; 3]) {
+    let size = 156.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click_and_drag());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let center = rect.center();
+    let radius = size * 0.36;
+    let (hue, sat, val) = rgb_to_hsv(*color);
+
+    // 120 círculos solapados dibujan el anillo de tonos.
+    for i in 0..120 {
+        let a = i as f32 * std::f32::consts::TAU / 120.0;
+        let rgb = hsv_to_rgb(i as f32 * 3.0, 1.0, 1.0);
+        ui.painter().circle_filled(
+            center + egui::vec2(a.cos(), a.sin()) * radius,
+            9.5,
+            egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+        );
+    }
+    // Centro con el color elegido y marcador de la posición actual.
+    ui.painter().circle_filled(center, radius - 12.0, egui::Color32::from_rgb(color[0], color[1], color[2]));
+    ui.painter().circle_stroke(center, radius - 12.0, egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(110)));
+    let a = hue.to_radians();
+    let marker = center + egui::vec2(a.cos(), a.sin()) * radius * (0.45 + 0.55 * sat);
+    ui.painter().circle_stroke(marker, 6.0, egui::Stroke::new(2.0_f32, egui::Color32::WHITE));
+
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+            let d = pos - center;
+            if d.length() > 2.0 {
+                let new_hue = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
+                let new_sat = (d.length() / radius).clamp(0.0, 1.0);
+                *color = hsv_to_rgb(new_hue, new_sat, val);
+            }
+        }
+    }
+}
 
 fn pill_label(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
