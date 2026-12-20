@@ -35,6 +35,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Comprobar versión
+        id: ver
         shell: pwsh
         run: |
           $m = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -42,6 +43,7 @@ jobs:
           $v = $m.Matches[0].Groups[1].Value
           $tag = '${{ steps.meta.outputs.tag }}'.TrimStart([char[]]@('v','V'))
           if ($v -ne $tag) { throw "Cargo.toml dice $v pero el tag es $tag. Actualiza Cargo.toml antes de publicar." }
+          "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "Versión: $v"
 
       - name: Compilar instalador
@@ -51,10 +53,20 @@ jobs:
       - name: Calcular SHA256
         shell: pwsh
         run: |
-          $setup = 'dist/FN-Launcher-Setup.exe'
+          $v = '${{ steps.ver.outputs.version }}'
+          $setup = "dist/FN-Launcher-Setup-$v.exe"
           if (-not (Test-Path -LiteralPath $setup)) { throw "No existe $setup" }
           $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $PWD "dist/FN-Launcher-Setup-$v.exe.sha256"), $h)
+          # Alias con nombre fijo para launchers antiguos.
+          Copy-Item -LiteralPath $setup -Destination 'dist/FN-Launcher-Setup.exe' -Force
           [IO.File]::WriteAllText((Join-Path $PWD 'dist/FN-Launcher-Setup.exe.sha256'), $h)
+          # SHA256 del exe suelto.
+          $exe = "dist/FN-Launcher-$v.exe"
+          if (Test-Path -LiteralPath $exe) {
+            $he = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+            [IO.File]::WriteAllText((Join-Path $PWD "dist/FN-Launcher-$v.exe.sha256"), $he)
+          }
           Write-Host "SHA256: $h"
 
       - name: Adjuntar archivos a la release
@@ -62,6 +74,8 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           files: |
+            dist/FN-Launcher-*.exe
+            dist/FN-Launcher-*.exe.sha256
             dist/FN-Launcher-Setup.exe
             dist/FN-Launcher-Setup.exe.sha256
-          fail_on_unmatched_files: true
+          fail_on_unmatched_files: false

@@ -117,7 +117,13 @@ pub fn install(update: &LauncherUpdate) -> Result<(), String> {
     let dir = config::app_dir().join("updates");
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("No se pudo crear {}: {e}", dir.display()))?;
-    let setup = dir.join(SETUP_NAME);
+    let file_name = update
+        .setup_url
+        .rsplit('/')
+        .next()
+        .filter(|n| n.to_ascii_lowercase().ends_with(".exe"))
+        .unwrap_or(SETUP_NAME);
+    let setup = dir.join(file_name);
 
     let url = ps_str(&update.setup_url);
     let out = ps_str(&setup.to_string_lossy());
