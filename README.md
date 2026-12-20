@@ -1,6 +1,7 @@
 # FN Launcher
 
-<img width="1377" height="818" alt="{07BE42F4-2F9A-496B-B947-695D181EC36B}" src="https://github.com/user-attachments/assets/f1da0d0e-4c09-4aa4-aed0-31ecc5d235b8" />
+<img width="1385" height="857" alt="{9B819FBE-0CE1-4A14-9767-5DA6294348EB}" src="https://github.com/user-attachments/assets/2d3798cd-85ae-422f-a953-232c34a674c8" />
+
 
 
 
@@ -10,13 +11,10 @@ Lanzador ligero de Fortnite escrito en Rust. La interfaz es completamente nativa
 
 ## Funciones
 
-- Inicio de sesión con Epic: se abre solo la ventana de login y la sesión se detecta automáticamente, sin copiar códigos.
+- Inicio de sesión con Epic: se abre solo la ventana de login y la sesión se detecta automáticamente.
 - Instalar Fortnite eligiendo carpeta e idioma, con asistente nativo.
 - Progreso de descarga con porcentaje, velocidad, disco, ETA y opciones de pausar/reanudar/cancelar.
 - Actualizar, reparar archivos y desinstalar.
-- Abrir la carpeta del juego y los registros.
-- Ajustes: idioma, hilos de descarga, descarga sin HTTPS, omisión de comprobación de versión y argumentos de lanzamiento.
-- Un solo usuario por instalación: **Salir** cierra la sesión actual.
 
 ## Cómo funciona
 
