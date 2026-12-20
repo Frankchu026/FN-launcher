@@ -1,7 +1,7 @@
 ; Instalador de FN Launcher (Inno Setup 6.3+). Se compila con build.ps1.
 #define AppName "FN Launcher"
 #ifndef AppVersion
-  #define AppVersion "0.4.0"
+  #define AppVersion "0.5.0"
 #endif
 #define AppExe "fn-launcher.exe"
 
